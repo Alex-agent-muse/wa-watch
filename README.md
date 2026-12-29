@@ -10,19 +10,25 @@ WhatsApp 命令行工具：登录、发信息、收信息、监控会话。
 wa login                     # 扫码登录（终端二维码 + data/qr.png），登录态持久化
 wa status [--online]         # 登录状态/账号/消息库与规则数；--online 真连一次验证
 wa send <号码> <文本>        # 经 watch 守护进程发消息（见下「单连接」），等回执
+wa send --cancel <队列id>    # 取消还没发出的排队消息
 wa inbox [--limit N]         # 最近落盘消息（全部会话，默认 20）
 wa read <号码> [--limit N]   # 与某号码的落盘消息
 wa watch                     # 长驻守护：全部新消息落盘，通知走本地队列+hook
-wa rules [list|init]         # 看规则 / 用示例初始化 data/rules.json
+wa rules [list|init]         # 看规则（含阶段/待推进）/ 用示例初始化
+wa rules confirm <规则名>    # 把规则推进到待确认的 proposedNextStage
+wa rules reset <规则名> [阶段] # 重置规则阶段（默认 initialStage）
 wa dry-run                   # 自测：规则/发送队列/进程锁（不登录、不真发）
 wa --help
 ./run.sh {start|stop|status} # watch 守护的后台启停（在 wa/ 目录下）
 ```
 
-数据目录：`$WA_HOME` 或工具目录下的 `data/`
+数据目录：`$WA_HOME` 或工具目录下的 `data/`（权限 0700，队列文件 0600：
+能写发送队列就等于能以该账号发消息）
 （`auth/` 登录态、`messages.jsonl` 消息库、`state.json` 去重与规则阶段、
-`rules.json` 规则、`notifications.jsonl` 通知队列、`send-queue.jsonl`/
-`send-results.jsonl` 发送队列与回执、`watch.lock` 进程锁、`wa.log` 日志、`qr.png` 二维码）。
+`rules.json` 规则、`notifications.jsonl` 通知队列、`notify-retry.jsonl`
+通知重试、`send-queue.jsonl`/`send-results.jsonl`/`send-cancels.jsonl`
+发送队列/回执/取消、`watch.lock` 进程锁、`heartbeat` 心跳、`wa.log` 日志、
+`qr.png` 二维码）。
 
 ## 安装
 
@@ -50,8 +56,13 @@ cd wa-watch && npm install
 `data/send-results.jsonl`，`wa send` 等到回执才退出。watch 没在跑时
 `wa send` 直接报错提示先启动，绝不偷偷自连。`data/watch.lock` 进程锁
 防止双开 watch；watch 运行中 `wa login` / `wa status --online` 也会被拒绝。
-守护进程重启不会重发已回执的消息（按回执去重）；断线期间排队的消息
-等重连后自动发出。
+守护进程重启不会重发已回执的消息（按回执去重）。排队消息带 2 分钟 TTL：
+过期或被取消的条目写 `ok:false`（expired/cancelled）回执、绝不迟发；
+`wa send` 等回执超时会把条目标记取消，避免重试时双发；相同号码+文本
+2 分钟内去重。发送成功先在内存记下 id 再写回执：回执写失败时停止
+drain 并告警，绝不每秒重发。回执 `ok:true` 只表示交给了 WhatsApp
+socket，不代表对方已收到/已读。队列与回执中超过 24 小时的已回执
+条目会被定期清理。
 
 ## 自动回复规则（rules.json，不写死代码）
 
@@ -69,9 +80,18 @@ transition 有非空 `reply`，才会自动回复。没写 `autoReply`（或为 
 确认细节→还价文案；同意/还价/坚持→wait 文案+通知；异常→只通知不回复）。
 
 默认就是 notify-only：规则只给阶段判断与建议文案，不自动回复；
-agent 被 hook 唤醒后判断再手动回复。其他消息只落盘+通知。
-消息按 id 去重；断线在守护进程内自动重连（指数退避，最高 60 秒），
-重连失败不退出进程、会写通知队列告警。
+agent 被 hook 唤醒后判断再手动回复。**notify-only 不自动推进阶段**：
+通知里给 `proposedNextStage`，阶段只在向该号码 `wa send` 回执成功
+（或显式 `wa rules confirm <名>`）后推进；`wa rules reset <名>` 可重置。
+自动回复模式下阶段也只在自动回复真正发出后推进。坏正则的 transition
+整条不命中，任何正则错误都会禁止自动回复；`rules.json` 解析失败时
+watch 发 `rule_error` 通知并拒绝启动（不会静默变成 0 条规则），
+`next` 指向不存在的阶段会被校验报错。
+其他消息只落盘+通知。消息按 id 去重；断线在守护进程内自动重连
+（指数退避，最高 60 秒，连接稳定 60 秒后才重置退避）。断开码分类：
+440（别处同登录态在连）停重连并通知，不互踢；403/badSession/loggedOut
+通知后退出等人工处理；515 立即重连不告警。普通断线连续失败 3 次
+才发 `connection_error`，恢复时发 `connection_restored`，防刷屏。
 
 ## 通知（本地队列 + hook）
 
@@ -82,10 +102,17 @@ watch 收到新消息时把一条 JSON 追加到 `data/notifications.jsonl`
 有新条目才唤醒 agent，无新条目静默。agent 被唤醒后读原文核实、
 判断后用 `wa send` 手动回复（默认 notify-only，不自动回复）。
 
-通知是 at-least-once：通知条目先写队列、成功后才把消息标 seen 并保存
-状态，写失败则不标 seen、等重投重试，不会静默丢失。规则正则写错不会
-被吞：watch 启动时会校验全部规则，错误写进通知队列（`rule_error`），
-单条消息命中坏正则时通知里带 `ruleErrors`。
+通知是 at-least-once：每条通知带单调 `seq`，消息类通知带 `msgId`，
+消费端可去重对账。通知条目先写队列、成功后才把消息标 seen 并保存
+状态；队列写失败则条目落盘到 `notify-retry.jsonl`，守护进程每 30 秒
+重试投递，启动时还会对账（已落盘、未 seen、无通知条目的消息补发）——
+不依赖 WhatsApp 重投。规则正则写错不会被吞：watch 启动时会校验全部
+规则，错误写进通知队列（`rule_error`），单条消息命中坏正则时通知里
+带 `ruleErrors`。
+守护进程每 30 秒写 `data/heartbeat`；hook 应检查心跳：watch 本应在
+运行（`data/watch.pid` 存在）但心跳超过 5 分钟未更新，说明守护进程
+已死，要告警唤醒（示例见 `examples/wa-notify-watch.sh`，水位机制与
+心跳告警互不破坏，同一心跳只告警一次）。
 
 ## 安全边界
 

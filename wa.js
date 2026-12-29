@@ -11,6 +11,8 @@
  *   wa read <number> [--limit N]
  *   wa watch                 daemon: store all, notify via local queue
  *   wa rules [list|init]     show rules / init data/rules.json from example
+ *   wa rules confirm|reset   advance pending stage / reset a rule's stage
+ *   wa send --cancel <id>    cancel a queued send
  *   wa dry-run               self-test (no login, no real send)
  *
  * Single-connection rule (P0): WhatsApp allows one socket per linked
@@ -32,6 +34,21 @@
  * compile errors are reported into the notification queue instead of
  * being swallowed, and reconnect failures back off and retry inside
  * the daemon instead of exiting on an unhandled rejection.
+ *
+ * Review round 2 (N1-N12): a sent queue id is remembered in memory
+ * before any disk write, so a receipt-write failure can never cause a
+ * resend (drain halts + alerts instead); queued sends expire after a
+ * 2-minute TTL, can be cancelled, and identical number+text sends are
+ * deduped; failed notifications persist to a retry file and are
+ * reconciled on startup (every entry carries msgId + monotonic seq);
+ * the daemon writes a heartbeat file an external hook can check;
+ * notify-only rules never advance their stage until a send receipt
+ * succeeds or `wa rules confirm` is run (`wa rules reset` resets);
+ * a transition with any bad regex never matches and errors block
+ * auto-reply; an unparseable rules.json refuses startup; disconnect
+ * codes are classified (440/403/badSession stop, no reconnect fight)
+ * and connection alerts fire only after repeated failures.
+ * Receipt ok:true means handed to the WhatsApp socket, not delivered.
  *
  * Data (auth session, message store, state, rules, log) lives in
  * $WA_HOME or <tool dir>/data - local only, never commit it.
@@ -56,8 +73,16 @@ const NOTIFY_QUEUE = path.join(DATA, 'notifications.jsonl');
 const SEND_QUEUE = path.join(DATA, 'send-queue.jsonl');
 const SEND_RESULTS = path.join(DATA, 'send-results.jsonl');
 const WATCH_LOCK = path.join(DATA, 'watch.lock');
+const SEND_CANCELS = path.join(DATA, 'send-cancels.jsonl');
+const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
+const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
+const SEND_TTL_MS = parseInt(process.env.WA_SEND_TTL_MS, 10) || 2 * 60 * 1000;
+const SEND_DEDUP_MS = parseInt(process.env.WA_SEND_DEDUP_MS, 10) || 2 * 60 * 1000;
 
-function ensureData() { fs.mkdirSync(DATA, { recursive: true }); }
+function ensureData() {
+  fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(DATA, 0o700); } catch (e) { /* best effort (N12) */ }
+}
 function ts() { return new Date().toISOString(); }
 function log(msg) {
   const line = `[${ts()}] ${msg}`;
@@ -77,8 +102,9 @@ function numberOfJid(jid) { return String(jid || '').split('@')[0]; }
 
 // ---------- JSONL helpers ----------
 function appendJsonl(file, rec) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(rec) + '\n');
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(file, 'a', 0o600); // N12: queue == send capability
+  try { fs.writeSync(fd, JSON.stringify(rec) + '\n'); } finally { fs.closeSync(fd); }
 }
 function readJsonl(file) {
   try {
@@ -89,75 +115,190 @@ function readJsonl(file) {
 }
 
 /**
- * Local notification queue: append one JSON line to
+ * Local notification queue (N3/N5): append one JSON line to
  * data/notifications.jsonl; an external hook/script can poll it with a
  * watermark and wake an agent only when there are new entries.
- * Returns true iff the entry was durably appended (callers must not
- * mark a message seen when this returns false - at-least-once).
- * entry: {type, number, text, rule, stage, nextStage, note, suggestedReply}
+ * Every entry carries a monotonic `seq` (consumer dedup) and, for
+ * message notifications, the WhatsApp `msgId` (reconciliation).
+ * If the queue append fails, the entry is persisted to
+ * data/notify-retry.jsonl and re-delivered by retryPendingNotifications
+ * (periodic + on startup) - WhatsApp will NOT redeliver a message just
+ * because we failed to notify, so retrying is on us. Returns true iff
+ * the entry is durable in the queue OR the retry file; callers must
+ * not mark a message seen when this returns false.
  */
-function notify(entry) {
-  const rec = { at: ts(), ...entry };
-  log(`NOTIFY: ${JSON.stringify(rec)}`);
+let notifySeq = null;
+function nextNotifySeq(queueFile = NOTIFY_QUEUE, retryFile = NOTIFY_RETRY) {
+  if (notifySeq === null) {
+    notifySeq = 0;
+    for (const f of [queueFile, retryFile]) {
+      for (const r of readJsonl(f)) {
+        if (typeof r.seq === 'number' && r.seq > notifySeq) notifySeq = r.seq;
+      }
+    }
+  }
+  return ++notifySeq;
+}
+function notifyTo(entry, { queueFile = NOTIFY_QUEUE, retryFile = NOTIFY_RETRY,
+                           logFn = log } = {}) {
+  const rec = { at: ts(), seq: nextNotifySeq(queueFile, retryFile), ...entry };
+  if (entry.seq) rec.seq = entry.seq;
+  logFn(`NOTIFY: ${JSON.stringify(rec)}`);
   try {
-    ensureData();
-    fs.appendFileSync(NOTIFY_QUEUE, JSON.stringify(rec) + '\n');
+    appendJsonl(queueFile, rec);
     return true;
   } catch (e) {
-    log(`notify queue append FAILED: ${e.message}`);
-    return false;
+    logFn(`notify queue append FAILED (${e.message}); persisting to retry file`);
+    try {
+      appendJsonl(retryFile, rec);
+      return true; // durable: retry loop / startup reconcile will deliver
+    } catch (e2) {
+      logFn(`notify retry persist FAILED too: ${e2.message}`);
+      return false;
+    }
   }
 }
+function notify(entry) { return notifyTo(entry); }
+/**
+ * Deliver persisted retry entries into the queue, skipping seqs that
+ * already made it (crash between queue append and retry rewrite).
+ * Remaining failures stay in the retry file. Returns counts.
+ */
+function retryPendingNotifications({ queueFile = NOTIFY_QUEUE,
+                                     retryFile = NOTIFY_RETRY, logFn = log } = {}) {
+  const pending = readJsonl(retryFile);
+  if (!pending.length) return { delivered: 0, remaining: 0 };
+  const queuedSeqs = new Set(readJsonl(queueFile).map((r) => r.seq));
+  const remaining = [];
+  let delivered = 0;
+  for (const rec of pending) {
+    if (rec.seq && queuedSeqs.has(rec.seq)) { delivered++; continue; }
+    try { appendJsonl(queueFile, rec); delivered++; }
+    catch (e) { remaining.push(rec); }
+  }
+  const tmp = `${retryFile}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, remaining.map((r) => JSON.stringify(r)).join('\n') +
+                   (remaining.length ? '\n' : ''), { mode: 0o600 });
+  fs.renameSync(tmp, retryFile);
+  if (delivered) logFn(`notify retry: delivered ${delivered}, remaining ${remaining.length}`);
+  return { delivered, remaining: remaining.length };
+}
+/**
+ * Startup reconciliation (N3): stored incoming messages that were
+ * never marked seen and have no notification entry (msgId match) get
+ * a补发 notification. Seen or already-notified messages are skipped,
+ * so history is not re-notified.
+ */
+function reconcileNotifications({ stored, seenIds, notifications, notifyFn }) {
+  const notifiedIds = new Set(notifications.map((n) => n.msgId).filter(Boolean));
+  const seen = new Set(seenIds || []);
+  let resent = 0;
+  for (const m of stored || []) {
+    if (!m.id || m.fromMe || seen.has(m.id) || notifiedIds.has(m.id)) continue;
+    if (m.jid && (m.jid.endsWith('@g.us') || m.jid === 'status@broadcast')) continue;
+    const ok = notifyFn({ type: 'message', msgId: m.id, number: m.number,
+                          text: m.text || '(non-text)', rule: null,
+                          note: 'startup reconciliation: stored but never notified' });
+    if (ok) resent++;
+  }
+  return resent;
+}
+// ---------- heartbeat (N4) ----------
+function writeHeartbeat(file = HEARTBEAT_FILE) {
+  ensureData();
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify({ at: ts(), pid: process.pid }) + '\n',
+                   { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+function heartbeatAgeMs(file = HEARTBEAT_FILE, now = Date.now()) {
+  try { return now - fs.statSync(file).mtimeMs; } catch (e) { return Infinity; }
+}
+function isHeartbeatStale(file = HEARTBEAT_FILE, maxAgeMs = 5 * 60 * 1000,
+                          now = Date.now()) {
+  return heartbeatAgeMs(file, now) > maxAgeMs;
+}
 
-// ---------- watch process lock (P0-1) ----------
+// ---------- watch process lock (P0-1, N11) ----------
 function pidAlive(pid) {
   if (!pid || pid === process.pid) return !!pid;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
-function readLockPid(lockFile) {
-  try { return parseInt(fs.readFileSync(lockFile, 'utf8').trim(), 10) || null; }
-  catch (e) { return null; }
+/** Linux /proc start-time ticks: distinguishes a reused pid (N11). */
+function procStartOf(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] || null;
+  } catch (e) { return null; }
 }
-/** Pid of a live watch daemon, or null. Stale locks count as no watch. */
+function readLockRaw(lockFile) {
+  try { return fs.readFileSync(lockFile, 'utf8'); } catch (e) { return null; }
+}
+/** Parse lock content: JSON {pid,startedAt,procStart} or legacy bare pid. */
+function parseLock(raw) {
+  if (!raw) return null;
+  try {
+    const j = JSON.parse(raw);
+    if (j && j.pid) return { pid: parseInt(j.pid, 10), procStart: j.procStart || null };
+  } catch (e) { /* legacy */ }
+  const pid = parseInt(String(raw).trim(), 10);
+  return pid ? { pid, procStart: null } : null;
+}
+function lockHolderAlive(lock) {
+  if (!lock || !pidAlive(lock.pid)) return false;
+  if (lock.procStart) {
+    const now = procStartOf(lock.pid);
+    if (now && String(now) !== String(lock.procStart)) return false; // pid reused
+  }
+  return true;
+}
+/** Pid of a live lock holder, or null. Stale locks count as no holder. */
 function watchPid(lockFile = WATCH_LOCK) {
-  const pid = readLockPid(lockFile);
-  return pid && pidAlive(pid) ? pid : null;
+  const lock = parseLock(readLockRaw(lockFile));
+  return lockHolderAlive(lock) ? lock.pid : null;
 }
 /**
- * Acquire the exclusive watch lock. Throws if another live watch holds
- * it; steals a stale lock (dead pid). Returns a release function.
+ * Acquire the exclusive session lock. EVERY socket-opening command
+ * (watch, login, status --online) takes this same lock (N11), so two
+ * logins or login+watch cannot open two connections. Throws if a live
+ * holder exists; steals a stale lock only if its content is unchanged
+ * since we read it (no deleting a fresh lock someone else just made).
  */
 function acquireWatchLock(lockFile = WATCH_LOCK) {
-  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-  for (let attempt = 0; attempt < 3; attempt++) {
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const fd = fs.openSync(lockFile, 'wx');
-      fs.writeSync(fd, String(process.pid));
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: ts(),
+                                        procStart: procStartOf(process.pid) }));
       fs.closeSync(fd);
       let released = false;
       return () => {
         if (released) return; released = true;
-        if (readLockPid(lockFile) === process.pid) {
+        const lock = parseLock(readLockRaw(lockFile));
+        if (lock && lock.pid === process.pid) {
           try { fs.unlinkSync(lockFile); } catch (e) { /* already gone */ }
         }
       };
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      const pid = readLockPid(lockFile);
-      if (pid && pidAlive(pid)) {
-        throw new Error(`another wa watch is already running (pid ${pid}); refusing to start a second one`);
+      const raw = readLockRaw(lockFile);
+      const lock = parseLock(raw);
+      if (lockHolderAlive(lock)) {
+        throw new Error(`another wa process already holds the WhatsApp session ` +
+                        `(pid ${lock.pid}); refusing a second connection`);
       }
-      log(`removing stale watch lock (pid ${pid})`);
+      if (readLockRaw(lockFile) !== raw) continue; // changed under us: re-check
+      log(`removing stale watch lock (pid ${lock && lock.pid})`);
       try { fs.unlinkSync(lockFile); } catch (err) { /* raced; retry */ }
     }
   }
   throw new Error('could not acquire watch lock');
 }
-/** Refuse socket-opening commands while watch holds the session. */
-function refuseIfWatchRunning(action) {
-  const pid = watchPid();
-  if (pid) {
-    console.error(`wa watch is running (pid ${pid}) and owns the WhatsApp session.`);
+/** Take the session lock or exit(3) with an explanation. */
+function acquireSessionLockOrExit(action) {
+  try { return acquireWatchLock(); } catch (e) {
+    console.error(e.message);
     console.error(`Refusing to ${action}: a second connection would kick the daemon (440) and may lose messages.`);
     console.error('Stop it first (./run.sh stop), or use `wa send` which goes through the daemon.');
     process.exit(3);
@@ -170,9 +311,13 @@ function readStore() { return readJsonl(STORE); }
 function loadState() {
   try {
     const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (s && Array.isArray(s.seenIds) && s.ruleStages) return s;
+    if (s && Array.isArray(s.seenIds) && s.ruleStages) {
+      if (!s.pendingStages) s.pendingStages = {};
+      if (!Array.isArray(s.history)) s.history = [];
+      return s;
+    }
   } catch (e) { /* fresh */ }
-  return { seenIds: [], ruleStages: {}, history: [] };
+  return { seenIds: [], ruleStages: {}, pendingStages: {}, history: [] };
 }
 function saveState(s) {
   ensureData();
@@ -181,11 +326,59 @@ function saveState(s) {
   fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
   fs.renameSync(tmp, STATE_FILE); // atomic: no half-written state
 }
-function loadRules() {
-  try {
-    const r = JSON.parse(fs.readFileSync(RULES_FILE, 'utf8'));
-    return Array.isArray(r.rules) ? r.rules.filter((x) => x.enabled !== false) : [];
-  } catch (e) { return []; }
+/**
+ * Reload state.json into the daemon's in-memory copy (N6): CLI commands
+ * (`wa rules confirm/reset`) edit the file while watch runs, so watch
+ * re-reads before deciding/advancing. Disk wins for stages/pending;
+ * seenIds are unioned so nothing is un-seen.
+ */
+function reloadState(state) {
+  const disk = loadState();
+  state.seenIds = [...new Set([...(state.seenIds || []), ...disk.seenIds])];
+  state.ruleStages = disk.ruleStages;
+  state.pendingStages = disk.pendingStages;
+  if ((disk.history || []).length > (state.history || []).length) {
+    state.history = disk.history;
+  }
+  return state;
+}
+/** Explicitly advance a rule to its pending proposed stage (N6). */
+function confirmPendingStage(state, rule) {
+  const pending = (state.pendingStages || {})[rule.name];
+  if (!pending) return null;
+  state.ruleStages[rule.name] = pending.proposedNextStage;
+  delete state.pendingStages[rule.name];
+  return pending.proposedNextStage;
+}
+/** Reset a rule's stage (default: its initialStage), clearing pending (N6). */
+function resetRuleStage(state, rule, stage) {
+  const target = stage || rule.initialStage || 'confirm';
+  state.ruleStages[rule.name] = target;
+  if (state.pendingStages) delete state.pendingStages[rule.name];
+  return target;
+}
+function loadRules(file = RULES_FILE) {
+  return loadRulesStrict(file).rules;
+}
+/**
+ * Strict rules load (N8): a missing file is fine (0 rules), but an
+ * unparseable file or wrong shape is an explicit error - never a
+ * silent degradation to 0 rules. Returns {rules, error, missing}.
+ */
+function loadRulesStrict(file = RULES_FILE) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (e) {
+    if (e.code === 'ENOENT') return { rules: [], error: null, missing: true };
+    return { rules: [], error: `cannot read rules file: ${e.message}` };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch (e) { return { rules: [], error: `rules.json is not valid JSON: ${e.message}` }; }
+  if (!parsed || !Array.isArray(parsed.rules)) {
+    return { rules: [], error: 'rules.json must be an object with a "rules" array' };
+  }
+  return { rules: parsed.rules.filter((x) => x && x.enabled !== false), error: null };
 }
 
 // ---------- rule engine (pure, testable) ----------
@@ -215,6 +408,9 @@ function matchWhen(when, text, errors) {
     const p = extractPrice(t);
     if (p === null || p < when.priceBetween[0] || p > when.priceBetween[1]) return false;
   }
+  // N7: any bad regex in this transition (incl. inside `none`, where
+  // "no match" would silently disable the exclusion) => no match.
+  if ([...compiled.values()].some((r) => r === null)) return false;
   const test = (re) => { const r = compiled.get(re); return r ? r.test(t) : false; };
   if (when.any && !when.any.some(test)) return false;
   if (when.all && !when.all.every(test)) return false;
@@ -225,11 +421,34 @@ function matchWhen(when, text, errors) {
   }
   return true;
 }
-/** Validate every regex in every rule; returns a list of error strings. */
+/**
+ * Validate rules (N8): every regex compiles, every `next` (transitions
+ * and default) and `initialStage` names an existing stage, numbers
+ * look dialable. Returns a list of error strings.
+ */
 function validateRules(rules) {
   const errors = [];
+  const seenNames = new Set();
   for (const rule of rules) {
+    if (!rule.name) errors.push('a rule has no name');
+    if (rule.name && seenNames.has(rule.name)) errors.push(`duplicate rule name ${rule.name}`);
+    seenNames.add(rule.name);
+    if (!/^\d{7,15}$/.test(normalizeNumber(rule.number))) {
+      errors.push(`rule ${rule.name}: number ${JSON.stringify(rule.number)} is not 7-15 digits`);
+    }
+    const stageNames = Object.keys(rule.stages || {});
+    if (!stageNames.length) errors.push(`rule ${rule.name}: no stages`);
+    if (rule.initialStage && !stageNames.includes(rule.initialStage)) {
+      errors.push(`rule ${rule.name}: initialStage ${rule.initialStage} does not exist`);
+    }
     for (const [stage, st] of Object.entries(rule.stages || {})) {
+      const entries = [...(st.transitions || []),
+                       ...(st.default ? [st.default] : [])];
+      for (const tr of entries) {
+        if (tr.next && !stageNames.includes(tr.next)) {
+          errors.push(`rule ${rule.name} stage ${stage}: next stage ${tr.next} does not exist`);
+        }
+      }
       for (const tr of st.transitions || []) {
         const errs = [];
         matchWhen(tr.when, '', errs); // compile-only pass
@@ -256,18 +475,26 @@ function decide(rule, stage, text) {
   }
   const shape = (entry, note) => {
     const wantsReply = entry.reply || null;
-    const auto = rule.autoReply === true && !!wantsReply;
+    // N7: any regex error anywhere in this stage blocks auto-reply.
+    const auto = rule.autoReply === true && !!wantsReply && errors.length === 0;
+    let next = entry.next || stage;
+    if (next !== stage && !(rule.stages || {})[next]) {
+      errors.push(`next stage ${next} does not exist; staying in ${stage}`);
+      next = stage;
+    }
     return {
       reply: auto ? wantsReply : null,
       suggestedReply: entry.suggestedReply || (auto ? null : wantsReply),
-      next: entry.next || stage,
+      next,
       note: note || entry.note || 'matched',
-      errors,
+      errors: [...new Set(errors)],
     };
   };
-  for (const tr of st.transitions || []) {
-    if (matchWhen(tr.when, text, errors)) return shape(tr);
-  }
+  // Compile-check every transition first so `errors` is complete
+  // before deciding on auto-reply (N7), then match in order.
+  const matches = (st.transitions || []).map((tr) => matchWhen(tr.when, text, errors));
+  const hitIdx = matches.findIndex(Boolean);
+  if (hitIdx >= 0) return shape(st.transitions[hitIdx]);
   return shape(st.default || {}, (st.default || {}).note || 'default, no auto-reply');
 }
 function ruleForNumber(rules, number) {
@@ -279,12 +506,15 @@ function ruleForNumber(rules, number) {
 /**
  * Process one incoming message with injected deps (testable).
  * Order matters: store -> decide -> NOTIFY -> only then mark seen and
- * save state. If notify fails the message stays unseen so a redelivery
- * reprocesses it (at-least-once; a duplicate notification is possible,
- * a silently lost one is not). Auto-reply send happens after the
- * incoming notification, and its outcome is notified separately.
- * deps: {rules, state, store(rec), notify(entry)->bool, saveState(),
- *        send(jid,text)->Promise<messageId>, log(msg)}
+ * save state. Notify failure persists to the retry file (N3); only if
+ * that also fails does the message stay unseen.
+ * Stage advancement (N6): notify-only NEVER advances the stage - the
+ * notification carries proposedNextStage and the proposal is parked in
+ * state.pendingStages. The stage advances only when a send to that
+ * number succeeds (daemon onSent hook) or `wa rules confirm` runs.
+ * With autoReply, the stage advances only after the auto-reply send
+ * itself succeeds. deps: {rules, state, store(rec), notify(entry)->bool,
+ * saveState(), send(jid,text)->Promise<messageId>, log(msg)}
  * Returns 'duplicate' | 'from-me' | 'notified' | 'notify-failed'.
  */
 async function handleIncoming(msg, deps) {
@@ -303,51 +533,79 @@ async function handleIncoming(msg, deps) {
 
   const rule = ruleForNumber(deps.rules, number);
   if (!rule) {
-    const ok = deps.notify({ type: 'message', number, text: text || '(non-text)',
-                             rule: null, note: '无规则匹配，仅落盘，转告用户' });
-    if (!ok) return 'notify-failed'; // stay unseen -> redelivery retries
+    const ok = deps.notify({ type: 'message', msgId: id, number,
+                             text: text || '(non-text)', rule: null,
+                             note: '无规则匹配，仅落盘，转告用户' });
+    if (!ok) return 'notify-failed'; // stay unseen; startup reconcile补发
     markSeen();
     return 'notified';
   }
   const stage = deps.state.ruleStages[rule.name] || rule.initialStage || 'confirm';
   const d = decide(rule, stage, text);
-  const entry = { type: 'rule_message', number, text: text || '(非文本)',
-                  rule: rule.name, stage, nextStage: d.next, note: d.note,
+  const entry = { type: 'rule_message', msgId: id, number,
+                  text: text || '(非文本)', rule: rule.name, stage,
+                  proposedNextStage: d.next, nextStage: d.next,
+                  stageAdvanced: false, note: d.note,
                   suggestedReply: d.suggestedReply };
   if (d.errors && d.errors.length) entry.ruleErrors = d.errors;
   if (d.reply) entry.autoReplyPending = d.reply;
   if (!deps.notify(entry)) return 'notify-failed';
-  // Notification is durable; now it is safe to advance state.
-  deps.state.ruleStages[rule.name] = d.next;
+  // Notification durable. Park the proposal; do NOT advance yet (N6).
+  if (!deps.state.pendingStages) deps.state.pendingStages = {};
+  if (d.next !== stage) {
+    deps.state.pendingStages[rule.name] = {
+      stage, proposedNextStage: d.next, msgId: id, at: ts() };
+  }
   deps.state.history.push({ at: ts(), rule: rule.name, id, incoming: text,
                             note: d.note, reply: d.reply, stageBefore: stage,
+                            proposedNextStage: d.next,
                             errors: d.errors && d.errors.length ? d.errors : undefined });
   markSeen();
-  deps.log(`rule ${rule.name} stage ${stage}->${d.next}: ${d.note}` +
+  deps.log(`rule ${rule.name} stage ${stage} (proposed ->${d.next}, not advanced): ${d.note}` +
            (d.errors && d.errors.length ? ` ERRORS: ${d.errors.join('; ')}` : ''));
   if (d.reply) {
     try {
       const sentId = await deps.send(jid, d.reply);
-      deps.store({ id: sentId, jid, number, fromMe: true, at: ts(), text: d.reply });
+      try {
+        deps.store({ id: sentId, jid, number, fromMe: true, at: ts(), text: d.reply });
+      } catch (e) { deps.log(`auto-reply store failed (message WAS sent): ${e.message}`); }
+      // Send succeeded: now the stage may advance (N6).
+      deps.state.ruleStages[rule.name] = d.next;
+      delete deps.state.pendingStages[rule.name];
+      deps.saveState();
       deps.log(`auto-replied to ${number}: ${JSON.stringify(d.reply)}`);
-      deps.notify({ type: 'rule_reply_sent', number, text, rule: rule.name,
-                    stage, nextStage: d.next, note: d.note, sentReply: d.reply });
+      deps.notify({ type: 'rule_reply_sent', msgId: id, number, text,
+                    rule: rule.name, stage, nextStage: d.next,
+                    stageAdvanced: true, note: d.note, sentReply: d.reply });
     } catch (e) {
-      deps.log(`auto-reply FAILED to ${number}: ${e.message}`);
-      deps.notify({ type: 'rule_reply_failed', number, text, rule: rule.name,
-                    stage, nextStage: d.next, note: d.note,
+      deps.log(`auto-reply FAILED to ${number}: ${e.message} (stage not advanced)`);
+      deps.notify({ type: 'rule_reply_failed', msgId: id, number, text,
+                    rule: rule.name, stage, proposedNextStage: d.next,
+                    nextStage: d.next, stageAdvanced: false, note: d.note,
                     suggestedReply: d.reply, error: e.message });
     }
   }
   return 'notified';
 }
 
-// ---------- send queue (P0-1) ----------
-function enqueueSend(number, text, queueFile = SEND_QUEUE) {
-  const rec = { id: crypto.randomUUID(), at: ts(),
-                number: normalizeNumber(number), text };
+// ---------- send queue (P0-1, N1/N2) ----------
+function validateSendNumber(number) {
+  const n = normalizeNumber(number);
+  if (!/^\d{7,15}$/.test(n)) {
+    throw new Error(`invalid phone number ${JSON.stringify(number)} (need 7-15 digits, international format)`);
+  }
+  return n;
+}
+function enqueueSend(number, text, queueFile = SEND_QUEUE, now = Date.now()) {
+  const rec = { id: crypto.randomUUID(), at: new Date(now).toISOString(),
+                expiresAt: new Date(now + SEND_TTL_MS).toISOString(),
+                number: validateSendNumber(number), text };
   appendJsonl(queueFile, rec);
   return rec;
+}
+/** Mark a queued send cancelled (N2): daemon writes a cancelled receipt. */
+function cancelSend(id, cancelsFile = SEND_CANCELS) {
+  appendJsonl(cancelsFile, { id, at: ts() });
 }
 /** Wait for the daemon's receipt for one queued send. */
 async function waitSendResult(id, { resultsFile = SEND_RESULTS, timeoutMs = 60000, pollMs = 250 } = {}) {
@@ -359,70 +617,254 @@ async function waitSendResult(id, { resultsFile = SEND_RESULTS, timeoutMs = 6000
     await sleep(pollMs);
   }
 }
+// N1: ids this process has already handed to WhatsApp (or terminally
+// failed), with the receipt we owe the results file. Checked before
+// any send, so a receipt-write failure can NEVER cause a resend.
+const inMemoryReceipts = new Map();
 /**
- * Drain the send queue once (daemon side). Entries already in the
- * results file are skipped, so a daemon restart never re-sends.
- * `send(jid, text)` must resolve to the sent message id.
- * Returns {sent, failed, skipped, pending} - pending entries are left
- * for the next drain (e.g. socket not connected yet).
+ * Drain the send queue once (daemon side).
+ * - Entries with a receipt are skipped (restart never re-sends).
+ * - Expired (TTL, default 2 min) or cancelled entries get an
+ *   ok:false receipt and are never sent (N2).
+ * - Identical number+text within the dedup window: later copy gets
+ *   an ok:false deduped receipt (N2).
+ * - Send success is recorded in memory BEFORE store/receipt writes;
+ *   each write is its own try. If the receipt cannot be written,
+ *   draining HALTS and an alert notification is queued - the message
+ *   is never resent (N1).
+ * `send(jid,text)` resolves to the sent message id. onSent(rec) runs
+ * after a successful send+receipt (stage advancement, N6).
+ * Returns {sent, failed, skipped, pending, expired, cancelled,
+ *          deduped, halted}.
  */
 async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
-                                send, store, isConnected = () => true, logFn = log } = {}) {
-  const done = new Set(readJsonl(resultsFile).map((r) => r.id));
-  let sent = 0, failed = 0, skipped = 0, pending = 0;
-  for (const rec of readJsonl(queueFile)) {
-    if (done.has(rec.id)) { skipped++; continue; }
-    if (!isConnected()) { pending++; continue; }
-    const jid = jidOf(rec.number);
+                                cancelsFile = SEND_CANCELS,
+                                send, store, isConnected = () => true,
+                                logFn = log, notifyFn = notify, onSent = null,
+                                appendResult = null, now = Date.now(),
+                                memory = inMemoryReceipts } = {}) {
+  const writeResult = appendResult || ((rec) => appendJsonl(resultsFile, rec));
+  const results = readJsonl(resultsFile);
+  const done = new Set(results.map((r) => r.id));
+  const cancelledIds = new Set(readJsonl(cancelsFile).map((r) => r.id));
+  const queue = readJsonl(queueFile);
+  const out = { sent: 0, failed: 0, skipped: 0, pending: 0, expired: 0,
+                cancelled: 0, deduped: 0, halted: false };
+  // Recent successful sends, for dedup (queue time of the original).
+  const recentSent = [];
+  for (const r of results) {
+    if (!r.ok) continue;
+    const q = queue.find((x) => x.id === r.id);
+    if (q) recentSent.push({ number: q.number, text: q.text, at: Date.parse(q.at) || 0, id: q.id });
+  }
+  const halt = (rec, err) => {
+    out.halted = true;
+    logFn(`RECEIPT WRITE FAILED for ${rec.id} (${err.message}); halting drain, ` +
+          'message will NOT be resent');
     try {
-      const messageId = await send(jid, rec.text);
-      if (store) store({ id: messageId, jid, number: rec.number,
-                         fromMe: true, at: ts(), text: rec.text });
-      appendJsonl(resultsFile, { id: rec.id, at: ts(), ok: true,
-                                 number: rec.number, messageId });
-      logFn(`queued send delivered to ${rec.number}: ${JSON.stringify(rec.text)}`);
-      sent++;
+      notifyFn({ type: 'send_receipt_failed', number: rec.number,
+                 text: `发送回执写失败，drain 已停止以防重发（id=${rec.id}）：${err.message}` });
+    } catch (e) { logFn(`alert notify also failed: ${e.message}`); }
+  };
+  for (const rec of queue) {
+    if (done.has(rec.id)) { out.skipped++; continue; }
+    if (memory.has(rec.id)) {
+      // Already sent/failed in this process; only the receipt is owed.
+      try { writeResult(memory.get(rec.id)); memory.delete(rec.id); out.skipped++; }
+      catch (e) { halt(rec, e); break; }
+      continue;
+    }
+    const queuedAt = Date.parse(rec.at) || now;
+    const expiresAt = rec.expiresAt ? Date.parse(rec.expiresAt) : queuedAt + SEND_TTL_MS;
+    let terminal = null;
+    if (cancelledIds.has(rec.id)) {
+      terminal = { ok: false, cancelled: true, error: 'cancelled before send' };
+      out.cancelled++;
+    } else if (now > expiresAt) {
+      terminal = { ok: false, expired: true,
+                   error: `expired in queue (TTL ${SEND_TTL_MS}ms), not sent` };
+      out.expired++;
+    } else {
+      const dup = recentSent.find((r) => r.number === rec.number &&
+        r.text === rec.text && Math.abs(queuedAt - r.at) <= SEND_DEDUP_MS);
+      if (dup) {
+        terminal = { ok: false, deduped: true, duplicateOf: dup.id,
+                     error: 'duplicate of a recent identical send, not sent again' };
+        out.deduped++;
+      }
+    }
+    if (terminal) {
+      const receipt = { id: rec.id, at: ts(), number: rec.number, ...terminal };
+      memory.set(rec.id, receipt);
+      try { writeResult(receipt); memory.delete(rec.id); }
+      catch (e) { halt(rec, e); break; }
+      logFn(`queued send ${rec.id} not sent: ${terminal.error}`);
+      continue;
+    }
+    if (!isConnected()) { out.pending++; continue; }
+    const jid = jidOf(rec.number);
+    let messageId;
+    try {
+      messageId = await send(jid, rec.text);
     } catch (e) {
-      appendJsonl(resultsFile, { id: rec.id, at: ts(), ok: false,
-                                 number: rec.number, error: e.message });
+      const receipt = { id: rec.id, at: ts(), ok: false,
+                        number: rec.number, error: e.message };
+      memory.set(rec.id, receipt); // terminal in this process either way
+      try { writeResult(receipt); memory.delete(rec.id); }
+      catch (e2) { halt(rec, e2); break; }
       logFn(`queued send FAILED to ${rec.number}: ${e.message}`);
-      failed++;
+      out.failed++;
+      continue;
+    }
+    // Sent. Record in memory FIRST (N1): from here, no failure below
+    // may ever cause this id to be sent again.
+    const receipt = { id: rec.id, at: ts(), ok: true,
+                      number: rec.number, messageId };
+    memory.set(rec.id, receipt);
+    recentSent.push({ number: rec.number, text: rec.text, at: queuedAt, id: rec.id });
+    if (store) {
+      try {
+        store({ id: messageId, jid, number: rec.number,
+                fromMe: true, at: ts(), text: rec.text });
+      } catch (e) {
+        logFn(`store after send FAILED (message WAS sent, not retrying): ${e.message}`);
+      }
+    }
+    try { writeResult(receipt); memory.delete(rec.id); }
+    catch (e) { halt(rec, e); break; }
+    logFn(`queued send delivered to ${rec.number}: ${JSON.stringify(rec.text)}`);
+    out.sent++;
+    if (onSent) {
+      try { await onSent(rec, receipt); }
+      catch (e) { logFn(`onSent hook failed: ${e.message}`); }
     }
   }
-  return { sent, failed, skipped, pending };
+  return out;
+}
+/**
+ * Compact queue/results/cancels (N12): drop receipted queue entries
+ * (and their receipts/cancels) older than maxAgeMs. Re-reads before
+ * rewriting and merges anything appended meanwhile, so a concurrent
+ * `wa send` is never lost.
+ */
+function compactSendFiles({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
+                            cancelsFile = SEND_CANCELS,
+                            maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
+  const cutoff = now - maxAgeMs;
+  const results = readJsonl(resultsFile);
+  const doneOld = new Set(results
+    .filter((r) => (Date.parse(r.at) || now) < cutoff).map((r) => r.id));
+  if (!doneOld.size) return { dropped: 0 };
+  const rewrite = (file, keep) => {
+    const current = readJsonl(file); // merge concurrent appends
+    const kept = current.filter(keep);
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, kept.map((r) => JSON.stringify(r)).join('\n') +
+                     (kept.length ? '\n' : ''), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  };
+  rewrite(queueFile, (r) => !doneOld.has(r.id));
+  rewrite(resultsFile, (r) => !doneOld.has(r.id));
+  try { rewrite(cancelsFile, (r) => !doneOld.has(r.id)); } catch (e) { /* optional */ }
+  return { dropped: doneOld.size };
 }
 
 // ---------- Baileys connection ----------
 /**
- * Connect with in-daemon reconnect: failures back off (2s..60s) and
- * retry forever instead of rejecting/exiting (P0-3); a throttled
- * notification is queued so a stuck connection is visible.
+ * Classify a disconnect status code (N9). Baileys DisconnectReason:
+ * loggedOut=401, forbidden=403, connectionReplaced=440,
+ * restartRequired=515, badSession=500, connectionClosed=428,
+ * connectionLost/timedOut=408, unavailableService=503.
+ * 440 means another process holds this session: reconnecting just
+ * fights it forever, so stop. 403/badSession/loggedOut cannot heal by
+ * retrying: notify and exit for a human (re-scan / check account).
+ * 515 is the normal post-pairing restart: reconnect at once, no alert.
+ */
+function classifyDisconnect(code) {
+  switch (code) {
+    case 440: return { action: 'stop', alert: 'connection_replaced',
+      reason: 'another process connected with this session (440); stopping instead of fighting it' };
+    case 403: return { action: 'stop', alert: 'forbidden',
+      reason: 'forbidden (403, possibly banned/restricted); stopping, human must check the account' };
+    case 500: return { action: 'stop', alert: 'bad_session',
+      reason: 'bad session (500); stopping, delete data/auth and re-scan with wa login' };
+    case 401: return { action: 'stop', alert: 'logged_out',
+      reason: 'logged out (401); delete data/auth and re-scan with wa login' };
+    case 515: return { action: 'restart', alert: null,
+      reason: 'restart required (515, normal after pairing)' };
+    default: return { action: 'retry', alert: null,
+      reason: `connection closed, code=${code}` };
+  }
+}
+/** Backoff resets only after a connection stayed up >= stableMs (N9). */
+function backoffAfterStable(backoffMs, connectedAt, now, stableMs = 60000) {
+  return connectedAt && now - connectedAt >= stableMs ? 2000 : backoffMs;
+}
+/**
+ * Connection alert throttling (N10): alert only after `threshold`
+ * consecutive failures (routine drops that self-heal stay silent),
+ * once per outage; a recovery after an alerted outage sends
+ * connection_restored.
+ */
+function createConnectionAlerter({ threshold = 3, notifyFn = notify } = {}) {
+  let consecutive = 0;
+  let alerted = false;
+  return {
+    recordFailure(why) {
+      consecutive++;
+      if (consecutive >= threshold && !alerted) {
+        alerted = true;
+        notifyFn({ type: 'connection_error',
+                   text: `WhatsApp 连接连续失败 ${consecutive} 次，守护进程退避重试中：${why}` });
+        return true;
+      }
+      return false;
+    },
+    recordSuccess() {
+      const wasAlerted = alerted;
+      consecutive = 0;
+      alerted = false;
+      if (wasAlerted) {
+        notifyFn({ type: 'connection_restored',
+                   text: 'WhatsApp 连接已恢复。' });
+      }
+      return wasAlerted;
+    },
+    get consecutive() { return consecutive; },
+    get alerted() { return alerted; },
+  };
+}
+/**
+ * Connect with in-daemon reconnect: transient failures back off
+ * (2s..60s, reset only after 60s stable - N9) and retry; terminal
+ * codes (440/403/badSession/loggedOut) notify and stop (N9).
  * onSock(sock|null, connected) tracks the current socket.
- * Resolves with the first connected socket; rejects only on loggedOut
- * before first connect.
+ * Resolves with the first connected socket; rejects if a terminal
+ * disconnect happens before first connect, exits(1) after it
+ * (heartbeat then goes stale and the hook alerts - N4).
  */
 async function connect({ onMessage, onSock } = {}) {
   ensureData();
   const {
-    default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion,
+    default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion,
   } = require('@whiskeysockets/baileys');
   const qrcodeTerminal = require('qrcode-terminal');
   const QRCode = require('qrcode');
   let backoffMs = 2000;
-  let lastErrorNotifyAt = 0;
+  let connectedAt = null;
+  let stableTimer = null;
+  const alerter = createConnectionAlerter({});
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    const scheduleRetry = (why) => {
-      const wait = backoffMs;
-      backoffMs = Math.min(backoffMs * 2, 60000);
+    const scheduleRetry = (why, immediate = false) => {
+      const wait = immediate ? 0 : backoffMs;
+      if (!immediate) backoffMs = Math.min(backoffMs * 2, 60000);
       log(`reconnecting in ${wait}ms (${why})`);
-      if (Date.now() - lastErrorNotifyAt > 5 * 60 * 1000) {
-        lastErrorNotifyAt = Date.now();
-        notify({ type: 'connection_error',
-                 text: `WhatsApp 连接异常，守护进程退避重试中：${why}` });
-      }
-      setTimeout(() => { attempt().catch((e) => scheduleRetry(`attempt failed: ${e.message}`)); }, wait);
+      setTimeout(() => { attempt().catch((e) => {
+        alerter.recordFailure(`attempt failed: ${e.message}`);
+        scheduleRetry(`attempt failed: ${e.message}`);
+      }); }, wait);
     };
     async function attempt() {
       const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -442,23 +884,35 @@ async function connect({ onMessage, onSock } = {}) {
             } catch (e) { log(`QR PNG save failed: ${e.message}`); }
           }
           if (connection === 'open') {
-            backoffMs = 2000;
+            connectedAt = Date.now();
             log(`WhatsApp connected as ${sock.user ? sock.user.id : 'unknown'}`);
+            alerter.recordSuccess();
+            if (stableTimer) clearTimeout(stableTimer);
+            stableTimer = setTimeout(() => {
+              backoffMs = backoffAfterStable(backoffMs, connectedAt, Date.now());
+            }, 60000);
+            if (stableTimer.unref) stableTimer.unref();
             if (onSock) onSock(sock, true);
             if (!settled) { settled = true; resolve(sock); }
           }
           if (connection === 'close') {
             if (onSock) onSock(null, false);
+            if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+            backoffMs = backoffAfterStable(backoffMs, connectedAt, Date.now());
+            connectedAt = null;
             const code = lastDisconnect && lastDisconnect.error &&
               lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
-            if (code === DisconnectReason.loggedOut) {
-              log('Logged out. Delete data/auth and run `wa login` to scan again.');
-              notify({ type: 'logged_out', text: 'WhatsApp 登录态失效（logged out），需删 data/auth 后重新 wa login 扫码。' });
-              if (!settled) { settled = true; reject(new Error('logged out')); }
+            const cls = classifyDisconnect(code);
+            if (cls.action === 'stop') {
+              log(`terminal disconnect: ${cls.reason}`);
+              notify({ type: cls.alert, text: `WhatsApp 连接终止：${cls.reason}` });
+              if (!settled) { settled = true; reject(new Error(cls.reason)); }
               else process.exit(1);
               return;
             }
-            scheduleRetry(`connection closed, code=${code}`);
+            if (cls.action === 'restart') { scheduleRetry(cls.reason, true); return; }
+            alerter.recordFailure(cls.reason);
+            scheduleRetry(cls.reason);
           }
         } catch (e) {
           log(`connection.update handler error: ${e.message}`);
@@ -473,7 +927,7 @@ async function connect({ onMessage, onSock } = {}) {
       }
     }
     attempt().catch((e) => {
-      if (!settled && /logged out/i.test(e.message)) { settled = true; reject(e); return; }
+      alerter.recordFailure(`initial attempt failed: ${e.message}`);
       scheduleRetry(`initial attempt failed: ${e.message}`);
     });
   });
@@ -488,12 +942,14 @@ function textOf(msg) {
 
 // ---------- commands ----------
 async function cmdLogin() {
-  refuseIfWatchRunning('log in');
-  log('login: waiting for QR scan / existing session...');
-  const sock = await connect({});
-  log(`logged in as ${sock.user && sock.user.id}; session persisted in ${AUTH_DIR}`);
-  notify({ type: 'logged_in', text: 'WhatsApp 已登录，wa 工具可用（send/read/watch）。' });
-  await sock.end(undefined);
+  const release = acquireSessionLockOrExit('log in'); // N11: hold, not just check
+  try {
+    log('login: waiting for QR scan / existing session...');
+    const sock = await connect({});
+    log(`logged in as ${sock.user && sock.user.id}; session persisted in ${AUTH_DIR}`);
+    notify({ type: 'logged_in', text: 'WhatsApp 已登录，wa 工具可用（send/read/watch）。' });
+    await sock.end(undefined);
+  } finally { release(); }
   process.exit(0);
 }
 
@@ -513,10 +969,12 @@ async function cmdStatus(online) {
   const pid = watchPid();
   console.log(pid ? `watch daemon running (pid ${pid})` : 'watch daemon not running');
   if (online) {
-    refuseIfWatchRunning('run an online status check');
-    const sock = await connect({});
-    console.log(`online check ok: ${sock.user && sock.user.id}`);
-    await sock.end(undefined);
+    const release = acquireSessionLockOrExit('run an online status check');
+    try {
+      const sock = await connect({});
+      console.log(`online check ok: ${sock.user && sock.user.id}`);
+      await sock.end(undefined);
+    } finally { release(); }
     process.exit(0);
   }
 }
@@ -526,7 +984,17 @@ async function cmdStatus(online) {
  * socket. Without a running daemon, fail loudly instead of kicking it.
  */
 async function cmdSend(number, text) {
+  if (number === '--cancel') {
+    if (!text) { console.error('usage: wa send --cancel <queue-id>'); process.exit(2); }
+    cancelSend(text.trim());
+    console.log(`cancel requested for queued send ${text.trim()} ` +
+                '(daemon writes a cancelled receipt if not yet sent)');
+    return;
+  }
   if (!number || !text) { console.error('usage: wa send <number> <text>'); process.exit(2); }
+  try { validateSendNumber(number); } catch (e) {
+    console.error(e.message); process.exit(2);
+  }
   const pid = watchPid();
   if (!pid) {
     console.error('wa watch is not running, so there is no daemon to send through.');
@@ -539,8 +1007,11 @@ async function cmdSend(number, text) {
   const timeoutMs = parseInt(process.env.WA_SEND_TIMEOUT_MS, 10) || 60000;
   const result = await waitSendResult(rec.id, { timeoutMs });
   if (!result) {
-    console.error(`no receipt within ${timeoutMs}ms; the message stays queued (${rec.id}) ` +
-                  'and the daemon will send it when connected. Check data/wa.log.');
+    // N2: cancel on timeout so a later retry cannot double-send.
+    cancelSend(rec.id);
+    console.error(`no receipt within ${timeoutMs}ms; queued send ${rec.id} marked ` +
+                  'cancelled (it will not be sent late; if it was already in ' +
+                  'flight it may still land - check data/wa.log before retrying).');
     process.exit(4);
   }
   if (!result.ok) {
@@ -563,7 +1034,7 @@ function cmdRead(number, limit) {
   printMessages(readStore().filter((m) => m.number === n).slice(-limit));
 }
 
-function cmdRules(sub) {
+function cmdRules(sub, arg, arg2) {
   if (sub === 'init') {
     ensureData();
     if (fs.existsSync(RULES_FILE)) { console.log(`already exists: ${RULES_FILE}`); return; }
@@ -571,12 +1042,49 @@ function cmdRules(sub) {
     console.log(`created ${RULES_FILE} from rules.example.json (example rule, auto-reply OFF)`);
     return;
   }
-  const rules = loadRules();
+  const { rules, error } = loadRulesStrict();
+  if (error) { // N8: loud, never silent 0 rules
+    console.error(`RULES ERROR: ${error}`);
+    process.exit(1);
+  }
+  if (sub === 'confirm' || sub === 'reset') {
+    const rule = rules.find((r) => r.name === arg);
+    if (!rule) {
+      console.error(`no rule named ${JSON.stringify(arg)}; known: ` +
+                    (rules.map((r) => r.name).join(', ') || '(none)'));
+      process.exit(2);
+    }
+    const state = loadState();
+    if (sub === 'confirm') {
+      const stage = confirmPendingStage(state, rule);
+      if (!stage) {
+        console.log(`rule ${rule.name}: no pending proposed stage to confirm ` +
+                    `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
+        return;
+      }
+      saveState(state);
+      console.log(`rule ${rule.name}: stage advanced to ${stage}`);
+    } else {
+      if (arg2 && !(rule.stages || {})[arg2]) {
+        console.error(`rule ${rule.name} has no stage ${JSON.stringify(arg2)}; ` +
+                      `stages: ${Object.keys(rule.stages || {}).join(', ')}`);
+        process.exit(2);
+      }
+      const stage = resetRuleStage(state, rule, arg2);
+      saveState(state);
+      console.log(`rule ${rule.name}: stage reset to ${stage} (pending proposal cleared)`);
+    }
+    return;
+  }
   if (!rules.length) { console.log(`no rules in ${RULES_FILE} (run: wa rules init)`); return; }
+  const state = loadState();
   for (const r of rules) {
+    const pending = (state.pendingStages || {})[r.name];
     console.log(`${r.name} number=${normalizeNumber(r.number)} ` +
                 `autoReply=${r.autoReply === true ? 'ON' : 'off'} ` +
-                `stages=${Object.keys(r.stages || {}).join(',')}`);
+                `stage=${state.ruleStages[r.name] || r.initialStage || 'confirm'}` +
+                (pending ? ` pending->${pending.proposedNextStage}` : '') +
+                ` stages=${Object.keys(r.stages || {}).join(',')}`);
   }
   const errors = validateRules(rules);
   for (const e of errors) console.log(`RULE ERROR: ${e}`);
@@ -599,10 +1107,30 @@ async function cmdWatch() {
     log(`unhandledRejection (daemon stays up): ${(e && e.stack) || e}`);
     notify({ type: 'daemon_error', text: `wa watch 内部异常（守护进程继续运行）：${(e && e.message) || e}` });
   });
+  // Uncaught exception: state is unknown - notify and exit so the
+  // heartbeat goes stale and the hook alerts (N4) instead of limping.
+  process.on('uncaughtException', (e) => {
+    log(`uncaughtException, exiting: ${(e && e.stack) || e}`);
+    try {
+      notify({ type: 'daemon_error',
+               text: `wa watch 未捕获异常已退出，需重启：${(e && e.message) || e}` });
+    } catch (err) { /* heartbeat staleness is the backstop */ }
+    cleanup();
+    process.exit(1);
+  });
 
-  const rules = loadRules();
+  // N8: unparseable rules.json refuses startup (loud, not 0 rules).
+  const { rules, error: rulesError } = loadRulesStrict();
+  if (rulesError) {
+    log(`RULES ERROR, refusing to start: ${rulesError}`);
+    notify({ type: 'rule_error',
+             text: `rules.json 解析失败，watch 拒绝启动：${rulesError}` });
+    cleanup();
+    process.exit(1);
+  }
   const state = loadState();
-  const storedIds = new Set(readStore().map((m) => m.id));
+  const stored = readStore();
+  const storedIds = new Set(stored.map((m) => m.id));
   log(`watch starting (pid ${process.pid}); ${rules.length} rule(s): ` +
       (rules.map((r) => `${r.name}(${normalizeNumber(r.number)}, autoReply=${r.autoReply === true ? 'ON' : 'off'})`).join(', ') || '(none)'));
   log('all new messages stored + notified; auto-reply only for rules with autoReply:true');
@@ -612,12 +1140,55 @@ async function cmdWatch() {
     notify({ type: 'rule_error', text: `规则配置错误：${e}` });
   }
 
+  // N3: deliver persisted notify retries, then reconcile stored-but-
+  // never-notified messages, before connecting.
+  try {
+    const r = retryPendingNotifications({});
+    if (r.delivered || r.remaining) {
+      log(`notify retry on startup: delivered=${r.delivered} remaining=${r.remaining}`);
+    }
+    const resent = reconcileNotifications({
+      stored, seenIds: state.seenIds,
+      notifications: readJsonl(NOTIFY_QUEUE), notifyFn: notify });
+    if (resent) log(`startup reconciliation re-notified ${resent} message(s)`);
+  } catch (e) { log(`startup notify reconciliation failed: ${e.message}`); }
+  try { compactSendFiles({}); } catch (e) { log(`send file compaction failed: ${e.message}`); }
+
+  // N4: heartbeat for the external hook (stale => daemon dead).
+  const beat = () => { try { writeHeartbeat(); } catch (e) {
+    log(`heartbeat write failed: ${e.message}`); } };
+  beat();
+  setInterval(beat, 30000);
+  setInterval(() => {
+    try { retryPendingNotifications({}); } catch (e) {
+      log(`notify retry failed: ${e.message}`); }
+  }, 30000);
+  setInterval(() => {
+    try { compactSendFiles({}); } catch (e) {
+      log(`send file compaction failed: ${e.message}`); }
+  }, 60 * 60 * 1000);
+
   let currentSock = null;
   let connected = false;
   const sendViaSock = async (jid, text) => {
     if (!currentSock || !connected) throw new Error('WhatsApp not connected');
     const sent = await currentSock.sendMessage(jid, { text });
     return sent.key.id;
+  };
+  // N6: a successful manual send to a rule's number advances its
+  // pending proposed stage (the reply the proposal was waiting for).
+  const onSent = async (rec) => {
+    const rule = ruleForNumber(rules, rec.number);
+    if (!rule) return;
+    reloadState(state);
+    const stage = confirmPendingStage(state, rule);
+    if (stage) {
+      saveState(state);
+      log(`rule ${rule.name}: stage advanced to ${stage} after successful send`);
+      notify({ type: 'stage_advanced', number: rec.number, rule: rule.name,
+               nextStage: stage, stageAdvanced: true,
+               text: `规则 ${rule.name} 阶段已推进到 ${stage}（send 回执成功）` });
+    }
   };
 
   // Send-queue drain loop: the daemon is the only sender (P0-1).
@@ -627,7 +1198,8 @@ async function cmdWatch() {
     draining = true;
     try {
       await drainSendQueue({ send: sendViaSock, store: storeMessage,
-                             isConnected: () => connected && !!currentSock });
+                             isConnected: () => connected && !!currentSock,
+                             onSent });
     } catch (e) {
       log(`send queue drain error: ${e.message}`);
     } finally { draining = false; }
@@ -641,6 +1213,7 @@ async function cmdWatch() {
       if (isConnected) drain(); // flush anything queued while offline
     },
     onMessage: async (sock, messages) => {
+      reloadState(state); // pick up CLI confirm/reset edits (N6)
       for (const msg of messages) {
         if (!msg.message) continue;
         const jid = msg.key.remoteJid || '';
@@ -655,7 +1228,7 @@ async function cmdWatch() {
         } catch (e) {
           log(`message handling error: ${e.stack || e.message}`);
           notify({ type: 'daemon_error',
-                   text: `消息处理异常（未标 seen，等待重投）：${e.message}` });
+                   text: `消息处理异常（未标 seen，启动对账会补发）：${e.message}` });
         }
       }
     },
@@ -795,7 +1368,7 @@ async function cmdDryRun() {
     const release = acquireWatchLock(lockFile);
     check('watch lock acquired', watchPid(lockFile) === process.pid);
     let secondThrew = false;
-    try { acquireWatchLock(lockFile); } catch (e) { secondThrew = /already running/.test(e.message); }
+    try { acquireWatchLock(lockFile); } catch (e) { secondThrew = /already (running|holds)/.test(e.message); }
     check('second watch refused by lock', secondThrew);
     release();
     check('lock released', watchPid(lockFile) === null && !fs.existsSync(lockFile));
@@ -806,6 +1379,236 @@ async function cmdDryRun() {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+
+
+  console.log('\n-- N1/N2: receipt failure never resends; TTL/cancel/dedup --');
+  const tmp2 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrun2-'));
+  try {
+    const q2 = path.join(tmp2, 'q.jsonl'), r2f = path.join(tmp2, 'r.jsonl');
+    const c2 = path.join(tmp2, 'c.jsonl');
+    const mem = new Map();
+    let sendCount = 0, alerts = 0;
+    const recA = enqueueSend('+20 123 456 7890', 'receipt-fail hello', q2);
+    const dA = await drainSendQueue({ queueFile: q2, resultsFile: r2f, cancelsFile: c2,
+      memory: mem, logFn: () => {}, notifyFn: () => { alerts++; return true; },
+      send: async () => { sendCount++; return 'mA'; },
+      store: () => { throw new Error('store boom'); }, // store fail must not resend
+      appendResult: () => { throw new Error('disk full'); } });
+    check('N1 receipt write failure halts drain + alerts',
+          dA.halted && alerts === 1 && sendCount === 1);
+    const dA2 = await drainSendQueue({ queueFile: q2, resultsFile: r2f, cancelsFile: c2,
+      memory: mem, logFn: () => {}, notifyFn: () => true,
+      send: async () => { sendCount++; return 'mA2'; }, store: () => {} });
+    check('N1 next drain writes owed receipt, never resends',
+          sendCount === 1 && dA2.sent === 0 &&
+          readJsonl(r2f).some((r) => r.id === recA.id && r.ok));
+
+    const old = enqueueSend('+20 123 456 7890', 'stale hello', q2,
+                            Date.now() - SEND_TTL_MS - 1000);
+    const dOld = await drainSendQueue({ queueFile: q2, resultsFile: r2f, cancelsFile: c2,
+      memory: mem, logFn: () => {}, notifyFn: () => true,
+      send: async () => { sendCount++; return 'x'; }, store: () => {} });
+    const oldReceipt = readJsonl(r2f).find((r) => r.id === old.id);
+    check('N2 expired queue entry not sent, expired receipt written',
+          dOld.expired === 1 && sendCount === 1 &&
+          !!oldReceipt && !oldReceipt.ok && oldReceipt.expired);
+
+    const recC = enqueueSend('+20 123 456 7890', 'cancel me', q2);
+    cancelSend(recC.id, c2);
+    const dC = await drainSendQueue({ queueFile: q2, resultsFile: r2f, cancelsFile: c2,
+      memory: mem, logFn: () => {}, notifyFn: () => true,
+      send: async () => { sendCount++; return 'x'; }, store: () => {} });
+    check('N2 cancelled entry not sent',
+          dC.cancelled === 1 && sendCount === 1 &&
+          readJsonl(r2f).some((r) => r.id === recC.id && r.cancelled));
+
+    const dup1 = enqueueSend('+20 123 456 7890', 'same text', q2);
+    const dup2 = enqueueSend('+20 123 456 7890', 'same text', q2);
+    const dDup = await drainSendQueue({ queueFile: q2, resultsFile: r2f, cancelsFile: c2,
+      memory: mem, logFn: () => {}, notifyFn: () => true,
+      send: async () => { sendCount++; return 'mDup'; }, store: () => {} });
+    check('N2 identical number+text deduped within window',
+          dDup.sent === 1 && dDup.deduped === 1 &&
+          readJsonl(r2f).some((r) => r.id === dup2.id && r.deduped));
+
+    let numberThrew = false;
+    try { enqueueSend('', 'hi', q2); } catch (e) { numberThrew = /invalid phone/.test(e.message); }
+    check('N12 empty/invalid number rejected at enqueue', numberThrew);
+
+    // N12 compaction drops old receipted entries, keeps recent
+    const q3 = path.join(tmp2, 'q3.jsonl'), r3 = path.join(tmp2, 'r3.jsonl');
+    const c3 = path.join(tmp2, 'c3.jsonl');
+    const oldRec = enqueueSend('+20 123 456 7890', 'ancient', q3, Date.now() - 48 * 3600e3);
+    appendJsonl(r3, { id: oldRec.id, at: new Date(Date.now() - 48 * 3600e3).toISOString(), ok: true });
+    const newRec = enqueueSend('+20 123 456 7890', 'recent', q3);
+    const comp = compactSendFiles({ queueFile: q3, resultsFile: r3, cancelsFile: c3 });
+    check('N12 compaction drops old receipted, keeps recent pending',
+          comp.dropped === 1 && readJsonl(q3).length === 1 &&
+          readJsonl(q3)[0].id === newRec.id && readJsonl(r3).length === 0);
+  } finally { fs.rmSync(tmp2, { recursive: true, force: true }); }
+
+  console.log('\n-- N3/N5: notify retry persistence, seq/msgId, reconcile --');
+  const tmp3 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrun3-'));
+  try {
+    const nq = path.join(tmp3, 'notifications.jsonl');
+    const nr = path.join(tmp3, 'notify-retry.jsonl');
+    const blockedQueue = path.join(tmp3, 'blocked'); // a directory: append fails
+    fs.mkdirSync(blockedQueue);
+    const okRetry = notifyTo({ type: 'message', msgId: 'mm1', number: '201234567890',
+                               text: 'hi' },
+                             { queueFile: blockedQueue, retryFile: nr, logFn: () => {} });
+    check('N3 notify queue failure persists to retry file (durable)',
+          okRetry && readJsonl(nr).length === 1);
+    const retryRec = readJsonl(nr)[0];
+    check('N5 retry entry carries msgId + seq',
+          retryRec.msgId === 'mm1' && typeof retryRec.seq === 'number');
+    const delivered = retryPendingNotifications({ queueFile: nq, retryFile: nr, logFn: () => {} });
+    check('N3 retry delivers into queue and clears retry file',
+          delivered.delivered === 1 && delivered.remaining === 0 &&
+          readJsonl(nq).length === 1 && readJsonl(nr).length === 0);
+    notifyTo({ type: 'message', msgId: 'mm2', text: 'two' },
+             { queueFile: nq, retryFile: nr, logFn: () => {} });
+    const seqs = readJsonl(nq).map((r) => r.seq);
+    check('N5 seq is monotonic', seqs.length === 2 && seqs[1] > seqs[0],
+          seqs.join(','));
+    const resentList = [];
+    const resent = reconcileNotifications({
+      stored: [{ id: 'a', number: '1', text: 'lost', fromMe: false },
+               { id: 'b', number: '1', text: 'seen', fromMe: false },
+               { id: 'c', number: '1', text: 'notified', fromMe: false },
+               { id: 'd', number: '1', text: 'mine', fromMe: true }],
+      seenIds: ['b'],
+      notifications: [{ msgId: 'c' }],
+      notifyFn: (e) => { resentList.push(e); return true; } });
+    check('N3 reconcile re-notifies only stored+unseen+unnotified',
+          resent === 1 && resentList[0].msgId === 'a');
+  } finally { fs.rmSync(tmp3, { recursive: true, force: true }); }
+
+  console.log('\n-- N4: heartbeat --');
+  const tmp4 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrun4-'));
+  try {
+    const hb = path.join(tmp4, 'heartbeat');
+    check('N4 missing heartbeat is stale', isHeartbeatStale(hb));
+    writeHeartbeat(hb);
+    check('N4 fresh heartbeat is not stale', !isHeartbeatStale(hb));
+    check('N4 old heartbeat is stale',
+          isHeartbeatStale(hb, 5 * 60 * 1000, Date.now() + 6 * 60 * 1000));
+  } finally { fs.rmSync(tmp4, { recursive: true, force: true }); }
+
+  console.log('\n-- N6: notify-only stage does not auto-advance --');
+  const state6 = { seenIds: [], ruleStages: {}, pendingStages: {}, history: [] };
+  let entry6 = null;
+  await handleIncoming(mkMsg('m6', cases[0][1]), { ...deps1, state: state6,
+    storedIds: new Set(), notify: (e) => { entry6 = e; return true; } });
+  check('N6 notification carries proposedNextStage, stageAdvanced=false',
+        entry6.proposedNextStage === 'bargain' && entry6.stageAdvanced === false &&
+        entry6.msgId === 'm6');
+  check('N6 stage NOT advanced in notify-only',
+        !state6.ruleStages[rule.name] &&
+        state6.pendingStages[rule.name].proposedNextStage === 'bargain');
+  check('N6 confirm advances to pending stage',
+        confirmPendingStage(state6, rule) === 'bargain' &&
+        state6.ruleStages[rule.name] === 'bargain');
+  check('N6 reset returns to initial stage',
+        resetRuleStage(state6, rule) === 'confirm' &&
+        state6.ruleStages[rule.name] === 'confirm');
+  const state6b = { seenIds: [], ruleStages: {}, pendingStages: {}, history: [] };
+  await handleIncoming(mkMsg('m6b', cases[0][1]), { ...deps1, state: state6b,
+    storedIds: new Set(), rules: [autoRule], notify: () => true,
+    send: async () => 'sent6' });
+  check('N6 auto-reply send success advances stage',
+        state6b.ruleStages[rule.name] === 'bargain');
+  const state6c = { seenIds: [], ruleStages: {}, pendingStages: {}, history: [] };
+  await handleIncoming(mkMsg('m6c', cases[0][1]), { ...deps1, state: state6c,
+    storedIds: new Set(), rules: [autoRule], notify: () => true,
+    send: async () => { throw new Error('send boom'); } });
+  check('N6 auto-reply send failure does NOT advance stage',
+        !state6c.ruleStages[rule.name]);
+
+  console.log('\n-- N7/N8: bad regex, rules parse failure, next validation --');
+  const noneBad = { name: 'nonebad', number: '201234567890', autoReply: true,
+    initialStage: 'confirm',
+    stages: { confirm: { transitions: [
+      { when: { any: ['hello'], none: ['[unclosed'] }, reply: 'auto!',
+        next: 'done', note: 'bad none' },
+    ], default: { reply: null, next: 'confirm', note: 'default' } },
+    done: { transitions: [], default: { reply: null, next: 'done' } } } };
+  const noneD = decide(noneBad, 'confirm', 'hello there');
+  check('N7 bad regex in none => transition does not match, no auto-reply',
+        noneD.next === 'confirm' && noneD.reply === null && noneD.errors.length >= 1);
+  const errAuto = { name: 'errauto', number: '201234567890', autoReply: true,
+    initialStage: 'confirm',
+    stages: { confirm: { transitions: [
+      { when: { any: ['[unclosed'] }, reply: 'x', next: 'done', note: 'bad' },
+      { when: { any: ['hello'] }, reply: 'auto!', next: 'done', note: 'good' },
+    ], default: { reply: null, next: 'confirm', note: 'default' } },
+    done: { transitions: [], default: { reply: null, next: 'done' } } } };
+  const errD = decide(errAuto, 'confirm', 'hello');
+  check('N7 errors non-empty => never auto-reply (demoted to suggestion)',
+        errD.reply === null && errD.suggestedReply === 'auto!' && errD.errors.length >= 1);
+  const tmp5 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrun5-'));
+  try {
+    const badJson = path.join(tmp5, 'rules.json');
+    fs.writeFileSync(badJson, '{not json');
+    const strict = loadRulesStrict(badJson);
+    check('N8 unparseable rules.json is an explicit error, not 0 silent rules',
+          !!strict.error && strict.rules.length === 0);
+    const missing = loadRulesStrict(path.join(tmp5, 'nope.json'));
+    check('N8 missing rules.json is fine (0 rules, no error)',
+          !missing.error && missing.missing);
+    const badNext = { name: 'badnext', number: '201234567890', initialStage: 'confirm',
+      stages: { confirm: { transitions: [
+        { when: { any: ['hi'] }, reply: null, next: 'nowhere', note: 'x' }],
+        default: { reply: null, next: 'alsonowhere' } } } };
+    const vErrs = validateRules([badNext]);
+    check('N8 validateRules flags nonexistent next stages',
+          vErrs.some((e) => /nowhere/.test(e)) && vErrs.some((e) => /alsonowhere/.test(e)),
+          vErrs.join('; '));
+  } finally { fs.rmSync(tmp5, { recursive: true, force: true }); }
+
+  console.log('\n-- N9/N10: disconnect classification, backoff, alert throttle --');
+  check('N9 440 stops (no reconnect fight)',
+        classifyDisconnect(440).action === 'stop');
+  check('N9 403 and badSession(500) stop',
+        classifyDisconnect(403).action === 'stop' &&
+        classifyDisconnect(500).action === 'stop' &&
+        classifyDisconnect(401).action === 'stop');
+  check('N9 515 restarts immediately, others retry',
+        classifyDisconnect(515).action === 'restart' &&
+        classifyDisconnect(428).action === 'retry');
+  check('N9 backoff resets only after 60s stable',
+        backoffAfterStable(30000, 1000, 1000 + 30000) === 30000 &&
+        backoffAfterStable(30000, 1000, 1000 + 61000) === 2000);
+  const alertLog = [];
+  const alerter = createConnectionAlerter({ threshold: 3,
+    notifyFn: (e) => alertLog.push(e.type) });
+  alerter.recordFailure('drop1');
+  alerter.recordFailure('drop2');
+  check('N10 no alert before threshold', alertLog.length === 0);
+  alerter.recordFailure('drop3');
+  alerter.recordFailure('drop4');
+  check('N10 one alert at threshold, no spam after',
+        alertLog.length === 1 && alertLog[0] === 'connection_error');
+  alerter.recordSuccess();
+  check('N10 recovery sends connection_restored',
+        alertLog.length === 2 && alertLog[1] === 'connection_restored');
+  alerter.recordFailure('blip');
+  alerter.recordSuccess();
+  check('N10 self-healed blip stays silent', alertLog.length === 2);
+
+  console.log('\n-- N11: lock format / pid reuse --');
+  const tmp6 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrun6-'));
+  try {
+    const lf = path.join(tmp6, 'watch.lock');
+    fs.writeFileSync(lf, JSON.stringify({ pid: process.pid, procStart: 'bogus-start' }));
+    check('N11 lock with mismatched procStart (reused pid) counts as stale',
+          watchPid(lf) === null);
+    const rel = acquireWatchLock(lf);
+    const held = parseLock(readLockRaw(lf));
+    check('N11 lock records pid + procStart',
+          held.pid === process.pid && !!held.procStart);
+    rel();
+  } finally { fs.rmSync(tmp6, { recursive: true, force: true }); }
 
   console.log(failures ? `\nDry-run FAILED: ${failures} check(s)` : '\nDry-run OK: all checks passed. No login, no real message sent.');
   if (failures) process.exit(1);
@@ -819,17 +1622,23 @@ Usage:
                                (refused while watch is running)
   wa status [--online]         login state / account / store+rules count / watch pid
   wa send <number> <text>      queue a message for the watch daemon to send
-                               (watch must be running; waits for its receipt)
+                               (watch must be running; waits for its receipt;
+                               2-min TTL, timeout cancels, duplicates deduped)
+  wa send --cancel <queue-id>  cancel a queued send before the daemon sends it
   wa inbox [--limit N]         recent stored messages (default 20)
   wa read <number> [--limit N] stored messages with one number
   wa watch                     daemon: store + notify all, send queued messages,
                                auto-reply only for rules with autoReply:true
-  wa rules [list|init]         list rules / init rules.json from example
+  wa rules [list|init]         list rules (+stage/pending) / init from example
+  wa rules confirm <name>      advance a rule to its pending proposed stage
+  wa rules reset <name> [stage] reset a rule's stage (default: initialStage)
   wa dry-run                   self-test (no login, no real send)
   wa --help                    this help
 
 Data dir: $WA_HOME or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
-  notifications.jsonl, send-queue.jsonl, send-results.jsonl, watch.lock, wa.log)
+  notifications.jsonl, notify-retry.jsonl, send-queue.jsonl, send-results.jsonl,
+  send-cancels.jsonl, watch.lock, heartbeat, wa.log)
+Receipt ok:true = handed to the WhatsApp socket, not delivery-confirmed.
 Daemon wrapper: ./run.sh {start|stop|status}  (runs wa watch in background)`);
 }
 
@@ -846,7 +1655,7 @@ async function main() {
     case 'inbox': return cmdInbox(limit);
     case 'read': return cmdRead(args[1], limit);
     case 'watch': return cmdWatch();
-    case 'rules': return cmdRules(args[1]);
+    case 'rules': return cmdRules(args[1], args[2], args[3]);
     case 'dry-run': case '--dry-run': return cmdDryRun();
     case '--help': case '-h': case 'help': case undefined: return usage();
     default: console.error(`unknown command: ${cmd}`); usage(); process.exit(2);
@@ -857,5 +1666,10 @@ if (require.main === module) {
   main().catch((e) => { log(`fatal: ${e.stack || e.message}`); process.exit(1); });
 }
 module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
-                   validateRules, handleIncoming, enqueueSend, waitSendResult,
-                   drainSendQueue, acquireWatchLock, watchPid };
+                   validateRules, loadRulesStrict, handleIncoming, enqueueSend,
+                   cancelSend, waitSendResult, drainSendQueue, compactSendFiles,
+                   acquireWatchLock, watchPid, parseLock, readLockRaw,
+                   notifyTo, retryPendingNotifications, reconcileNotifications,
+                   writeHeartbeat, isHeartbeatStale, confirmPendingStage,
+                   resetRuleStage, classifyDisconnect, backoffAfterStable,
+                   createConnectionAlerter, validateSendNumber };

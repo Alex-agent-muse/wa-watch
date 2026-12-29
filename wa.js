@@ -13,7 +13,7 @@
  *                            pending stage (R5: advancement is explicit;
  *                            sending the exact suggestedReply also counts)
  *   wa inbox [--limit N]     recent stored messages (all chats)
- *   wa read <number> [--limit N]
+ *   wa read <number> [--limit N]  (media rows show the downloaded file path)
  *   wa watch                 daemon: store all, notify via local queue
  *   wa rules [list|init]     show rules / init data/rules.json from example
  *   wa rules confirm|reset   advance pending stage / reset a rule's stage
@@ -75,6 +75,14 @@
  * types are validated, and terminal disconnects use distinct exit
  * codes (10 replaced/forbidden, 11 logged out, 12 repeated 500).
  *
+ * Inbound media (image/video/document/audio) is downloaded by the
+ * daemon to data/media/<msgId>.<ext> (0600, 20MB cap, WA_MEDIA_MAX_BYTES
+ * / WA_MEDIA_DIR to override; WA_MEDIA_DOWNLOAD=0 disables). Store and
+ * notification records carry media:{type,path,mimetype,size} or
+ * mediaError; a failed download never blocks the message. Only the
+ * downloaded file persists - the raw media key is NOT stored, so media
+ * received before this feature cannot be backfilled.
+ *
  * Data (auth session, message store, state, rules, log) lives in
  * $WA_HOME or <tool dir>/data - local only, never commit it.
  *
@@ -105,6 +113,10 @@ const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
 const LID_MAP_FILE = path.join(DATA, 'lid-map.json');
+const MEDIA_DIR = process.env.WA_MEDIA_DIR || path.join(DATA, 'media');
+const MEDIA_MAX_BYTES = parseInt(process.env.WA_MEDIA_MAX_BYTES,10) || 20*1024*1024;
+const MEDIA_DOWNLOAD_TIMEOUT_MS = parseInt(process.env.WA_MEDIA_TIMEOUT_MS,10) || 60000;
+const MEDIA_DOWNLOAD_ENABLED = process.env.WA_MEDIA_DOWNLOAD !== '0';
 // T3/T4/T6: lookup timeout + rate caps (env-tunable, 0 disables a cap)
 const LOOKUP_TIMEOUT_MS = parseInt(process.env.WA_LOOKUP_TIMEOUT_MS,10) || 10000;
 const CHECK_TTL_MS = parseInt(process.env.WA_CHECK_TTL_MS,10) || 2*60*1000;
@@ -474,6 +486,7 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn, lidM
       let d; try { d = decide(rule, stage, m.text); }
       catch(e){ d={next:stage,suggestedReply:null,errors:[`decide failed: ${e.message}`],note:'decide error'}; } // S5
       entry = { type: 'rule_message', at: m.at, reconciled: true,
+                ...(m.media?{media:m.media}:{}), ...(m.mediaError?{mediaError:m.mediaError}:{}),
                 msgId: m.id, number: mNumber, text: m.text || '(非文本)',
                 rule: rule.name, stage, proposedNextStage: d.next,
                 nextStage: d.next, stageAdvanced: false,
@@ -492,6 +505,7 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn, lidM
       }
     } else {
       entry = { type: 'message', at: m.at, reconciled: true, msgId: m.id,
+                ...(m.media?{media:m.media}:{}), ...(m.mediaError?{mediaError:m.mediaError}:{}),
                 number: m.number, text: m.text || '(non-text)', rule: null,
                 note: 'reconciliation补发: stored but never notified（原消息时间见 at）' };
     }
@@ -920,6 +934,96 @@ function ruleForNumber(rules, number) {
   return rules.find((r) => normalizeNumber(r.number) === n) || null;
 }
 
+// ---------- inbound media download ----------
+const MEDIA_TYPES = { imageMessage:'image', videoMessage:'video',
+                      documentMessage:'document', audioMessage:'audio',
+                      stickerMessage:'sticker' };
+const MEDIA_EXT = { 'image/jpeg':'jpg','image/png':'png','image/gif':'gif',
+  'image/webp':'webp','video/mp4':'mp4','video/3gpp':'3gp',
+  'video/quicktime':'mov','audio/ogg':'ogg','audio/mpeg':'mp3',
+  'audio/mp4':'m4a','audio/aac':'aac','audio/wav':'wav','audio/amr':'amr',
+  'application/pdf':'pdf','text/plain':'txt','application/zip':'zip',
+  'application/msword':'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document':'docx',
+  'application/vnd.ms-excel':'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'xlsx' };
+/** Unwrap ephemeral/viewOnce/documentWithCaption wrappers. */
+function unwrapMessage(m) {
+  let cur = m || {};
+  for (let i=0;i<4;i++) {
+    const inner = (cur.ephemeralMessage && cur.ephemeralMessage.message) ||
+      (cur.viewOnceMessage && cur.viewOnceMessage.message) ||
+      (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) ||
+      (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) ||
+      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message);
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur;
+}
+/** Media descriptor for a message, or null for plain text. */
+function mediaInfoOf(msg) {
+  const m = unwrapMessage(msg && msg.message);
+  for (const [key,type] of Object.entries(MEDIA_TYPES)) {
+    const part = m[key];
+    if (!part) continue;
+    const mimetype = String(part.mimetype || '').split(';')[0].trim().toLowerCase();
+    // fileLength may be a Long-like {low,high} or number/string
+    let size = null;
+    const fl = part.fileLength;
+    if (typeof fl === 'number') size = fl;
+    else if (fl && typeof fl.toNumber === 'function') { try{size=fl.toNumber();}catch(e){} }
+    else if (fl && typeof fl.low === 'number') size = fl.low + (fl.high||0)*4294967296;
+    else if (fl != null && /^\d+$/.test(String(fl))) size = parseInt(String(fl),10);
+    return { type, mimetype: mimetype || null, size,
+             fileName: part.fileName || null,
+             caption: part.caption || '' };
+  }
+  return null;
+}
+/** Extension from a whitelisted mimetype only (never sender filename). */
+function mediaExtFor(mimetype) { return MEDIA_EXT[mimetype] || 'bin'; }
+/** Safe on-disk name: msgId sanitized, no separators/traversal. */
+function mediaFileName(msgId, mimetype) {
+  const safe = String(msgId || 'unknown').replace(/[^A-Za-z0-9_-]/g,'_').replace(/^_+|_+$/g,'').slice(0,128) || 'unknown';
+  return `${safe}.${mediaExtFor(mimetype)}`;
+}
+/**
+ * Download one inbound media message to MEDIA_DIR via injected
+ * deps.download(msg)->Promise<Buffer> (daemon binds Baileys
+ * downloadMediaMessage). Returns {type,path,mimetype,size,fileName?}
+ * or {type,error}. Never throws: failure must not block the message.
+ */
+async function downloadInboundMedia(msg, info, deps = {}) {
+  const dir = deps.mediaDir || MEDIA_DIR;
+  const maxBytes = deps.maxBytes || MEDIA_MAX_BYTES;
+  const base = { type: info.type, mimetype: info.mimetype };
+  if (info.fileName) base.fileName = info.fileName;
+  if (info.size != null && info.size > maxBytes)
+    return { ...base, error:`media too large (${info.size} bytes > ${maxBytes} cap), not downloaded` };
+  if (!deps.download) return { ...base, error:'no media downloader bound (daemon offline?)' };
+  try {
+    const buf = await deps.download(msg);
+    if (!Buffer.isBuffer(buf) || !buf.length)
+      return { ...base, error:'media download returned no data' };
+    if (buf.length > maxBytes)
+      return { ...base, error:`media too large (${buf.length} bytes > ${maxBytes} cap), discarded` };
+    fs.mkdirSync(dir, { recursive:true, mode:0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch(e){}
+    const file = path.join(dir, mediaFileName(msg.key && msg.key.id, info.mimetype));
+    // Defence in depth: resolved path must stay inside the media dir.
+    if (!path.resolve(file).startsWith(path.resolve(dir) + path.sep))
+      return { ...base, error:'media path escaped media dir, refused' };
+    const tmp = `${file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, buf, { mode:0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch(e){}
+    return { ...base, path: file, size: buf.length };
+  } catch (e) {
+    return { ...base, error:`media download failed: ${e.message}` };
+  }
+}
+
 // ---------- incoming message handling (at-least-once, P0-3) ----------
 /**
  * Process one incoming message with injected deps (testable).
@@ -946,9 +1050,31 @@ async function handleIncoming(msg, deps) {
   else if (resolved.learned) { try{saveLidMap(lidMap);}catch(e){} }
   const text = textOf(msg);
   if (deps.state.seenIds.includes(id)) return 'duplicate';
+  // Media: download BEFORE store/notify so both records carry the
+  // local path. Failure is recorded, never blocks (at-least-once).
+  const mediaInfo = mediaInfoOf(msg);
+  let media = null;
+  if (mediaInfo && !msg.key.fromMe && MEDIA_DOWNLOAD_ENABLED) {
+    media = await downloadInboundMedia(msg, mediaInfo,
+      { download: deps.downloadMedia, mediaDir: deps.mediaDir,
+        maxBytes: deps.mediaMaxBytes });
+    if (media.error) deps.log(`media ${mediaInfo.type} from ${number}: ${media.error}`);
+    else deps.log(`media ${mediaInfo.type} from ${number} saved: ${media.path} (${media.size} bytes)`);
+  } else if (mediaInfo) {
+    media = { type: mediaInfo.type, mimetype: mediaInfo.mimetype,
+              ...(mediaInfo.fileName?{fileName:mediaInfo.fileName}:{}),
+              error: msg.key.fromMe ? 'own message, not downloaded'
+                                    : 'media download disabled (WA_MEDIA_DOWNLOAD=0)' };
+  }
+  const mediaFields = media ? (media.path
+    ? { media: { type:media.type, path:media.path, mimetype:media.mimetype,
+                 size:media.size, ...(media.fileName?{fileName:media.fileName}:{}) } }
+    : { media: { type:media.type, mimetype:media.mimetype,
+                 ...(media.fileName?{fileName:media.fileName}:{}) },
+        mediaError: media.error }) : {};
   if (!deps.storedIds || !deps.storedIds.has(id)) {
     try {
-      deps.store({ id, jid, number, ...(resolved.lid?{lid:resolved.lid}:{}), fromMe: !!msg.key.fromMe, at: ts(), text });
+      deps.store({ id, jid, number, ...(resolved.lid?{lid:resolved.lid}:{}), fromMe: !!msg.key.fromMe, at: ts(), text, ...mediaFields });
     } catch (e) {
       // R3: store itself failed (disk full): reconciliation cannot
       // find a message that never landed, so keep the raw message in
@@ -985,8 +1111,8 @@ async function handleIncoming(msg, deps) {
   const rule = ruleForNumber(deps.rules, number);
   if (!rule) {
     const ok = deps.notify({ type: 'message', msgId: id, number,
-                             ...(resolved.lid?{lid:resolved.lid}:{}),
-                             text: text || '(non-text)', rule: null,
+                             ...(resolved.lid?{lid:resolved.lid}:{}), ...mediaFields,
+                             text: text || (mediaInfo ? `(${mediaInfo.type})` : '(non-text)'), rule: null,
                              note: resolved.unresolved
                                ? '无规则匹配，仅落盘，转告用户（发送者为未映射 LID，号码未知）'
                                : '无规则匹配，仅落盘，转告用户' });
@@ -997,8 +1123,8 @@ async function handleIncoming(msg, deps) {
   const stage = deps.state.ruleStages[rule.name] || rule.initialStage || 'confirm';
   const d = decide(rule, stage, text);
   const entry = { type: 'rule_message', msgId: id, number,
-                  ...(resolved.lid?{lid:resolved.lid}:{}),
-                  text: text || '(非文本)', rule: rule.name, stage,
+                  ...(resolved.lid?{lid:resolved.lid}:{}), ...mediaFields,
+                  text: text || (mediaInfo ? `(${mediaInfo.type})` : '(非文本)'), rule: rule.name, stage,
                   proposedNextStage: d.next, nextStage: d.next,
                   stageAdvanced: false, note: d.note,
                   suggestedReply: d.suggestedReply };
@@ -1538,9 +1664,12 @@ async function connect({ onMessage, onSock } = {}) {
 
 function textOf(msg) {
   const m = msg.message || {};
-  return m.conversation ||
-    (m.extendedTextMessage && m.extendedTextMessage.text) ||
-    (m.imageMessage && m.imageMessage.caption) || '';
+  const u = unwrapMessage(m);
+  return u.conversation ||
+    (u.extendedTextMessage && u.extendedTextMessage.text) ||
+    (u.imageMessage && u.imageMessage.caption) ||
+    (u.videoMessage && u.videoMessage.caption) ||
+    (u.documentMessage && u.documentMessage.caption) || '';
 }
 
 // ---------- commands ----------
@@ -1661,7 +1790,11 @@ async function cmdCheck(number) {
 function printMessages(list) {
   if (!list.length) { console.log('(no stored messages)'); return; }
   for (const m of list) {
-    console.log(`${m.at} ${m.fromMe ? '->' : '<-'} ${m.number} ${JSON.stringify(m.text || '(non-text)')}`);
+    const mediaNote = m.media
+      ? ` [media:${m.media.type}${m.media.path ? ' ' + m.media.path : ''}]` +
+        (m.mediaError ? ` [mediaError: ${m.mediaError}]` : '')
+      : '';
+    console.log(`${m.at} ${m.fromMe ? '->' : '<-'} ${m.number} ${JSON.stringify(m.text || '(non-text)')}${mediaNote}`);
   }
 }
 function cmdInbox(limit) { printMessages(readStore().slice(-limit)); }
@@ -1869,7 +2002,7 @@ async function cmdWatch() {
           await handleIncoming(msg, {
             rules, state, storedIds, store: storeMessage, notify, log,
             saveState: () => saveState(state), send: sendViaSock,
-            lidMap, saveLidMap: persistLidMap,
+            lidMap, saveLidMap: persistLidMap, downloadMedia: downloadMediaViaSock,
             retryQueue: incomingRetryQueue });
         } catch (e) {
           log(`incoming retry failed: ${e.message}`);
@@ -1887,6 +2020,23 @@ async function cmdWatch() {
       log(`send file compaction failed: ${e.message}`); }
   }, 60 * 60 * 1000);
 
+  // Media download via Baileys; reuploadRequest lets WhatsApp
+  // re-upload expired media. Timeout race: a hung download must not
+  // wedge message handling (failure is recorded, message proceeds).
+  const downloadMediaViaSock = async (msg) => {
+    if (!currentSock) throw new Error('WhatsApp not connected');
+    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+    let timer;
+    try {
+      return await Promise.race([
+        downloadMediaMessage(msg, 'buffer', {},
+          { reuploadRequest: currentSock.updateMediaMessage }),
+        new Promise((_, reject) => { timer = setTimeout(
+          () => reject(new Error(`media download timed out after ${MEDIA_DOWNLOAD_TIMEOUT_MS}ms`)),
+          MEDIA_DOWNLOAD_TIMEOUT_MS); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  };
   const sendViaSock = async (jid, text, opts = {}) => {
     if (!currentSock || !connected) throw new Error('WhatsApp not connected');
     // First-contact: resolve via onWhatsApp (exists + jid/lid); blind
@@ -2081,7 +2231,7 @@ async function cmdWatch() {
             store: storeMessage, notify, log,
             saveState: () => saveState(state),
             send: sendViaSock, retryQueue: incomingRetryQueue,
-            lidMap, saveLidMap: persistLidMap,
+            lidMap, saveLidMap: persistLidMap, downloadMedia: downloadMediaViaSock,
           });
         } catch (e) {
           log(`message handling error: ${e.stack || e.message}`);
@@ -2721,6 +2871,60 @@ async function cmdDryRun() {
     } finally { fs.rmSync(tmpT,{recursive:true,force:true}); }
   }
 
+
+  console.log('\n-- media download --');
+  { const img = { key:{id:'IMG1',remoteJid:'201234567890@s.whatsapp.net'},
+      message:{ imageMessage:{ mimetype:'image/jpeg', fileLength:12345, caption:'car' } } };
+    const info = mediaInfoOf(img);
+    check('media image detected', info && info.type==='image' && info.size===12345);
+    check('media caption is text', textOf(img)==='car');
+    const wrapped = { message:{ ephemeralMessage:{ message:{
+      videoMessage:{ mimetype:'video/mp4; codecs=x', fileLength:{low:99,high:0} } } } } };
+    const wi = mediaInfoOf(wrapped);
+    check('media ephemeral video unwrapped', wi && wi.type==='video' && wi.mimetype==='video/mp4' && wi.size===99);
+    check('media text message is null', mediaInfoOf(mkMsg('t1','hi'))===null);
+    check('media filename sanitized', mediaFileName('../../etc/passwd','image/jpeg')==='etc_passwd.jpg');
+    check('media unknown mimetype bin', mediaExtFor('application/x-evil')==='bin');
+    const tmpM = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunM-'));
+    try {
+      const ok = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, download: async()=>Buffer.from('fakejpeg') });
+      check('media downloaded to msgId file', !!ok.path && ok.path.endsWith('IMG1.jpg') &&
+            fs.readFileSync(ok.path,'utf8')==='fakejpeg' && ok.size===8);
+      check('media file 0600', (fs.statSync(ok.path).mode & 0o777)===0o600);
+      const big = await downloadInboundMedia(img, {...info,size:21*1024*1024},
+        { mediaDir:tmpM, download: async()=>{ throw new Error('must not download'); } });
+      check('media oversize pre-check skipped', !!big.error && /too large/.test(big.error));
+      const bigBuf = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, maxBytes:4, download: async()=>Buffer.from('12345') });
+      check('media oversize buffer discarded', !!bigBuf.error && /too large/.test(bigBuf.error));
+      const fail = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, download: async()=>{ throw new Error('gone'); } });
+      check('media failure recorded not thrown', !!fail.error && /gone/.test(fail.error));
+      // end-to-end handleIncoming carries media path in store+notify
+      const storedM=[], notifiedM=[];
+      const stM={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      const rM = await handleIncoming(img, { rules:[], state:stM, storedIds:new Set(),
+        store:(r)=>storedM.push(r), notify:(e)=>{notifiedM.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
+        mediaDir:tmpM, downloadMedia: async()=>Buffer.from('fakejpeg') });
+      check('media handleIncoming notified with path', rM==='notified' &&
+            storedM[0].media.path.endsWith('IMG1.jpg') &&
+            notifiedM[0].media.path===storedM[0].media.path &&
+            notifiedM[0].text==='car');
+      const img2 = { key:{id:'IMG2',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ imageMessage:{ mimetype:'image/png' } } };
+      const stored2=[], notified2=[];
+      const st2={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      const r2 = await handleIncoming(img2, { rules:[], state:st2, storedIds:new Set(),
+        store:(r)=>stored2.push(r), notify:(e)=>{notified2.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
+        mediaDir:tmpM, downloadMedia: async()=>{ throw new Error('expired'); } });
+      check('media download failure does not block message', r2==='notified' &&
+            /expired/.test(stored2[0].mediaError) && notified2[0].text==='(image)');
+    } finally { fs.rmSync(tmpM,{recursive:true,force:true}); }
+  }
+
   console.log(failures ? `\nDry-run FAILED: ${failures} check(s)` : '\nDry-run OK: all checks passed. No login, no real message sent.');
   if (failures) process.exit(1);
 }
@@ -2752,7 +2956,7 @@ Usage:
   wa --help                    this help
 
 Data dir: $WA_HOME or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
-  notifications.jsonl, notify-retry.jsonl, notify-seq, send-queue.jsonl,
+  notifications.jsonl, notify-retry.jsonl, notify-seq, media/, send-queue.jsonl,
   send-results.jsonl, send-cancels.jsonl, watch.lock, heartbeat, wa.log)
 Receipt ok:true = handed to the WhatsApp socket, not delivery-confirmed.
 Terminal disconnect exit codes: 10 replaced/forbidden, 11 logged out
@@ -2807,4 +3011,5 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    createConnectionAlerter, validateSendNumber, withFileLock,
                    resolveIncoming, rememberMapping, loadLidMap, saveLidMap,
                    interpretOnWhatsApp, lookupOnWhatsApp, createRateLimiter,
-                   parseSendArgs, compactCheckFiles, isLidJid };
+                   parseSendArgs, compactCheckFiles, isLidJid, mediaInfoOf,
+                   mediaFileName, mediaExtFor, downloadInboundMedia, unwrapMessage };

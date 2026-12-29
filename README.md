@@ -165,3 +165,14 @@ WhatsApp 现在用 LID 寻址：首发前经 `onWhatsApp` 解析，入站 `@lid`
 只有明确 `exists=false` 才报未注册。`wa check` 默认限 60 次/小时、
 陌生号码首发限 20 个/天（`WA_CHECK_PER_HOUR` /
 `WA_FIRST_CONTACT_PER_DAY` 可调），防触发风控。
+
+## 入站媒体下载
+
+入站图片/视频/文档/音频由守护进程自动下载到 `data/media/<msgId>.<ext>`
+（目录 0700、文件 0600；扩展名只按 mimetype 白名单，不用发送方文件名；
+msgId 做路径消毒）。默认上限 20MB（`WA_MEDIA_MAX_BYTES` 可调，
+`WA_MEDIA_DIR` 改目录，`WA_MEDIA_DOWNLOAD=0` 关闭，下载超时
+`WA_MEDIA_TIMEOUT_MS` 默认 60 秒）。落盘与通知记录带
+`media:{type,path,mimetype,size}`，`wa read`/`wa inbox` 显示路径；
+下载失败只记 `mediaError`，不阻塞消息。注意：只保存下载后的文件，
+不存原始 media key——功能上线前收到的媒体无法补下载。

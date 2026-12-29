@@ -9,8 +9,12 @@ WhatsApp 命令行工具：登录、发信息、收信息、监控会话。
 ```bash
 wa login                     # 扫码登录（终端二维码 + data/qr.png），登录态持久化
 wa status [--online]         # 登录状态/账号/消息库与规则数；--online 真连一次验证
-wa send [--advance] <号码> <文本> # 经 watch 守护进程发消息（见下「单连接」），等回执
-                               # --advance：成功后推进规则 pending 阶段（见下）
+wa send [--advance <msgId>] [--force] [--] <号码> <文本>  # 经守护进程发，等回执
+                               # --advance 必须带你看过的 pending 提议 msgId，
+                               # 无 pending/不一致拒绝入队；正文末尾的
+                               # --advance/--force 会报错，要原样发用 -- 分隔
+wa check <号码>              # onWhatsApp 查注册（经守护进程，不发消息；
+                               # 退出码 0 存在/1 明确不存在/5 查询无结果）
 wa send --cancel <队列id>    # 取消还没发出的排队消息
 wa inbox [--limit N]         # 最近落盘消息（全部会话，默认 20）
 wa read <号码> [--limit N]   # 与某号码的落盘消息
@@ -86,9 +90,10 @@ transition 有非空 `reply`，才会自动回复。没写 `autoReply`（或为 
 
 默认就是 notify-only：规则只给阶段判断与建议文案，不自动回复；
 agent 被 hook 唤醒后判断再手动回复。**notify-only 不自动推进阶段**：
-通知里给 `proposedNextStage`，推进必须显式——`wa send --advance`
-回执成功、或发送与 `suggestedReply` 完全一致的文本、或
-`wa rules confirm <名>`；普通 `wa send`（如「请稍等」）不推进。
+通知里给 `proposedNextStage` 与 `msgId`，推进必须显式——
+`wa send --advance <msgId>`（绑定你看过的那条提议，新消息覆盖后
+旧 msgId 拒绝入队、不匹配会发通知）回执成功、或发送与
+`suggestedReply` 完全一致的文本、或 `wa rules confirm <名> [msgId]`；普通 `wa send`（如「请稍等」）不推进。
 每条新消息都会覆盖或清除旧的 pending 提议，过期提议不会被后来的
 无关发送误推进。`wa rules reset <名>` 可重置。
 自动回复模式下阶段也只在自动回复真正发出后推进。坏正则的 transition
@@ -150,3 +155,34 @@ msgId/seq 集合去重，不要只用「seq 大于水位」），消息类通知
   （护照、证件、财务信息等）。成交与否永远由账号主人决定。
 - `data/`（登录态、消息库、真实规则）只留本地，绝不提交仓库/分享。
 - 用完监控记得 `./run.sh stop`。
+
+## LID 寻址与查询限流
+
+WhatsApp 现在用 LID 寻址：首发前经 `onWhatsApp` 解析，入站 `@lid`
+消息用 `senderPn` 还原手机号，号码↔LID 映射缓存于 `data/lid-map.json`
+（双向，`wa read`/规则按手机号匹配，缓存命中不再查询）。
+查询 10 秒超时（超时不算发送不确定）；查询无结果只报「无结果重试」，
+`onWhatsApp` 返回空数组才报未注册，返回 undefined 是查询失败重试。未映射 LID 发送者记为 `lid:<digits>`（不是手机号），可用 `wa send lid:<digits> <文本>` 直接回复该会话、`wa read lid:<digits>` 查看。映射缓存 30 天过期重查；首发限流计数持久化、缓存命中也计数。`wa check` 默认限 60 次/小时、
+陌生号码首发限 20 个/天（`WA_CHECK_PER_HOUR` /
+`WA_FIRST_CONTACT_PER_DAY` 可调），防触发风控。
+
+## 入站媒体下载
+
+入站图片/视频/文档/音频先落盘通知（`media.status:pending`），再由守护进程
+流式下载到 `data/media/<msgId>.<ext>`（目录 0700、文件 0600；扩展名只按
+mimetype 白名单，不用发送方文件名；msgId 做路径消毒），完成后补发
+`media_ready`/`media_failed` 通知带路径——下载崩溃/超时不丢消息。下载在后台
+进行，不阻塞同批后续消息；超时是硬截止（下载器不返回、流中途卡住都算），
+到时销毁流、删临时文件。流式计数超上限同样销毁，不整载内存。默认单文件
+上限 20MB（`WA_MEDIA_MAX_BYTES`）、陌生人媒体总配额 500MB
+（`WA_MEDIA_TOTAL_MAX_BYTES`，规则内发送者豁免；并发下载按启动顺序预留配额、落盘前重算用量，谎报大小也
+不会一起超额；后台下载并发上限 3，`WA_MEDIA_CONCURRENCY` 可调）、保留 30 天（`WA_MEDIA_RETENTION_DAYS`，只删本工具
+命名的文件，目录里的其他文件不动也不计配额）；`WA_MEDIA_DIR` 改目录，
+`WA_MEDIA_DOWNLOAD=0` 关闭，下载超时 `WA_MEDIA_TIMEOUT_MS` 默认 60 秒。
+viewOnce 媒体默认不下载只记收到（嵌套包装与媒体自带 viewOnce 标记都识别，
+记录带 `media.viewOnce`；`WA_MEDIA_VIEWONCE=1` 才下载）。守护进程中途死亡
+留下的 pending 媒体会在启动/周期检查时恢复标记 `media_failed`（原始
+media key 不保存、无法续传，需请发送者重发）。
+`wa read`/`wa inbox` 显示路径；下载失败只记 `mediaError`，不阻塞消息。
+注意：只保存下载后的文件，不存原始 media key——功能上线前收到的媒体
+无法补下载。

@@ -5,14 +5,15 @@
  * Commands:
  *   wa login                 QR login (terminal + PNG), persists session
  *   wa status [--online]     login state / account
- *   wa send [--advance] <number> <text>
+ *   wa send [--advance <msgId>] [--force] <number> <text>   (-- = literal text)
+ *   wa check <number>        onWhatsApp lookup via daemon (no message sent)
  *                            enqueue a message; the running watch daemon
  *                            sends it and writes a receipt (see below).
  *                            --advance: on success, advance the rule's
  *                            pending stage (R5: advancement is explicit;
  *                            sending the exact suggestedReply also counts)
  *   wa inbox [--limit N]     recent stored messages (all chats)
- *   wa read <number> [--limit N]
+ *   wa read <number> [--limit N]  (media rows show the downloaded file path)
  *   wa watch                 daemon: store all, notify via local queue
  *   wa rules [list|init]     show rules / init data/rules.json from example
  *   wa rules confirm|reset   advance pending stage / reset a rule's stage
@@ -74,6 +75,23 @@
  * types are validated, and terminal disconnects use distinct exit
  * codes (10 replaced/forbidden, 11 logged out, 12 repeated 500).
  *
+ * Inbound media (image/video/document/audio) is stored+notified
+ * first (media:pending), then streamed by the daemon to
+ * data/media/<msgId>.<ext> (0600, 20MB/file cap WA_MEDIA_MAX_BYTES,
+ * 500MB total stranger quota WA_MEDIA_TOTAL_MAX_BYTES, 30d retention
+ * WA_MEDIA_RETENTION_DAYS; viewOnce not downloaded unless
+ * WA_MEDIA_VIEWONCE=1) and a media_ready/media_failed notification
+ * follows with the path. Downloads run in the background (never block
+ * later messages in the batch) under a hard timeout that also covers
+ * a stalled stream / hung downloader; media_update rows are skipped
+ * by reconciliation; orphaned pending media (daemon died mid-download)
+ * is recovered as media_failed on startup/periodically.
+ * / WA_MEDIA_DIR to override; WA_MEDIA_DOWNLOAD=0 disables). Store and
+ * notification records carry media:{type,path,mimetype,size} or
+ * mediaError; a failed download never blocks the message. Only the
+ * downloaded file persists - the raw media key is NOT stored, so media
+ * received before this feature cannot be backfilled.
+ *
  * Data (auth session, message store, state, rules, log) lives in
  * $WA_HOME or <tool dir>/data - local only, never commit it.
  *
@@ -98,9 +116,26 @@ const SEND_QUEUE = path.join(DATA, 'send-queue.jsonl');
 const SEND_RESULTS = path.join(DATA, 'send-results.jsonl');
 const WATCH_LOCK = path.join(DATA, 'watch.lock');
 const SEND_CANCELS = path.join(DATA, 'send-cancels.jsonl');
+const CHECK_QUEUE = path.join(DATA, 'check-queue.jsonl');
+const CHECK_RESULTS = path.join(DATA, 'check-results.jsonl');
 const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
+const LID_MAP_FILE = path.join(DATA, 'lid-map.json');
+const MEDIA_DIR = process.env.WA_MEDIA_DIR || path.join(DATA, 'media');
+const MEDIA_MAX_BYTES = parseInt(process.env.WA_MEDIA_MAX_BYTES,10) || 20*1024*1024;
+const MEDIA_DOWNLOAD_TIMEOUT_MS = parseInt(process.env.WA_MEDIA_TIMEOUT_MS,10) || 60000;
+const MEDIA_DOWNLOAD_ENABLED = process.env.WA_MEDIA_DOWNLOAD !== '0';
+const MEDIA_TOTAL_MAX_BYTES = parseInt(process.env.WA_MEDIA_TOTAL_MAX_BYTES,10) || 500*1024*1024;
+const MEDIA_RETENTION_MS = (parseInt(process.env.WA_MEDIA_RETENTION_DAYS,10) || 30) * 24*60*60*1000;
+const MEDIA_VIEWONCE_DOWNLOAD = process.env.WA_MEDIA_VIEWONCE === '1';
+const MEDIA_CONCURRENCY = Math.max(1,
+  parseInt(process.env.WA_MEDIA_CONCURRENCY,10) || 3); // X2
+// T3/T4/T6: lookup timeout + rate caps (env-tunable, 0 disables a cap)
+const LOOKUP_TIMEOUT_MS = parseInt(process.env.WA_LOOKUP_TIMEOUT_MS,10) || 10000;
+const CHECK_TTL_MS = parseInt(process.env.WA_CHECK_TTL_MS,10) || 2*60*1000;
+const CHECK_PER_HOUR = parseInt(process.env.WA_CHECK_PER_HOUR,10) || 60;
+const FIRST_CONTACT_PER_DAY = parseInt(process.env.WA_FIRST_CONTACT_PER_DAY,10) || 20;
 const SEND_TTL_MS = parseInt(process.env.WA_SEND_TTL_MS, 10) || 2 * 60 * 1000;
 const SEND_DEDUP_MS = parseInt(process.env.WA_SEND_DEDUP_MS, 10) || 2 * 60 * 1000;
 const RECEIPT_RETRY_MS = parseInt(process.env.WA_RECEIPT_RETRY_MS, 10) || 5000;
@@ -135,14 +170,139 @@ function normalizeNumber(raw) {
   if (n.startsWith('00')) n = n.slice(2);
   return n;
 }
-function jidOf(number) { return `${normalizeNumber(number)}@s.whatsapp.net`; }
+function jidOf(number) { const m=/^lid:(\d+)$/.exec(String(number||'')); return m ? m[1]+'@lid' : `${normalizeNumber(number)}@s.whatsapp.net`; }
 function numberOfJid(jid) { return String(jid || '').split('@')[0]; }
+const isLidJid = (jid) => String(jid||'').endsWith('@lid');
+// T1/T4: persistent number<->LID mapping cache. Shape:
+// { byNumber: {<phone>: <lidJid>}, byLid: {<lidDigits>: <phone>},
+//   checkedAt: {<phone>: iso} }  (checkedAt = last onWhatsApp query)
+function loadLidMap(file = LID_MAP_FILE) {
+  try { const m = JSON.parse(fs.readFileSync(file,'utf8'));
+    return { byNumber:m.byNumber||{}, byLid:m.byLid||{}, checkedAt:m.checkedAt||{}, firstContacts:m.firstContacts||[] };
+  } catch(e){ return { byNumber:{}, byLid:{}, checkedAt:{}, firstContacts:[] }; }
+}
+function saveLidMap(map, file = LID_MAP_FILE) {
+  ensureData();
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(map), { mode:0o600 });
+  fs.renameSync(tmp, file);
+}
+function rememberMapping(map, number, lidJid) {
+  const n = normalizeNumber(number);
+  if (!n || !isLidJid(lidJid)) return false;
+  const lid = numberOfJid(lidJid);
+  if (map.byNumber[n] === lidJid && map.byLid[lid] === n) return false;
+  map.byNumber[n] = lidJid; map.byLid[lid] = n; return true;
+}
+/** T1: resolve an incoming message to a phone number. @lid senders
+ *  carry key.senderPn (Baileys decode); fall back to the mapping
+ *  cache, else the LID digits with unresolved=true. Learns mappings. */
+function resolveIncoming(msg, map) {
+  const key = (msg && msg.key) || {};
+  const jid = key.remoteJid || '';
+  if (!isLidJid(jid)) return { number: numberOfJid(jid), lid: null, unresolved:false };
+  const lid = numberOfJid(jid);
+  const pn = key.senderPn || key.remoteJidAlt || key.participantPn || '';
+  let number = pn && !isLidJid(pn) ? normalizeNumber(numberOfJid(pn)) : '';
+  let learned = false;
+  // U4: only learn from inbound; fromMe senderPn is our own number.
+  if (number && !key.fromMe) learned = rememberMapping(map, number, jid);
+  else if (!number && map.byLid[lid]) number = map.byLid[lid];
+  // U3: unresolved LID is NOT a phone number; tag it lid:<digits>.
+  return { number: number || ('lid:' + lid), lid, unresolved: !number, learned };
+}
+/** T5: only a definite exists=false is "not on WhatsApp"; empty /
+ *  undefined / malformed results are 'unknown' (throttle/transient). */
+function interpretOnWhatsApp(res) {
+  // U1: Baileys returns [] for unregistered, undefined on failure.
+  if (Array.isArray(res) && !res.length) return { status:'not_on_whatsapp', hit:null };
+  if (!Array.isArray(res)) return { status:'unknown', hit:null };
+  const hit = res.find((r)=>r && r.exists);
+  if (hit) return { status:'exists', hit };
+  if (res.some((r)=>r && r.exists === false)) return { status:'not_on_whatsapp', hit:null };
+  return { status:'unknown', hit:null };
+}
+/** T3: bounded onWhatsApp query; timeout is NOT uncertain (no send). */
+async function lookupOnWhatsApp(sock, jid, timeoutMs = LOOKUP_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      sock.onWhatsApp(jid),
+      new Promise((_,reject)=>{ timer=setTimeout(()=>{
+        const e=new Error(`onWhatsApp lookup timed out after ${timeoutMs}ms (query only, nothing sent; retry)`);
+        e.code='lookup_timeout'; reject(e); }, timeoutMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+/** T4: sliding-window rate limiter (pure, testable). */
+function createRateLimiter(limit, windowMs) {
+  const hits = [];
+  return {
+    allow(now = Date.now()) {
+      if (!limit) return true;
+      while (hits.length && now - hits[0] >= windowMs) hits.shift();
+      return hits.length < limit;
+    },
+    record(now = Date.now()) { hits.push(now); },
+    count(now = Date.now()) {
+      while (hits.length && now - hits[0] >= windowMs) hits.shift();
+      return hits.length;
+    },
+  };
+}
+/** T7: parse `wa send` args. Leading flags only; --advance REQUIRES
+ *  an explicit msgId (T2); a trailing --advance/--force in the body
+ *  is an error (use -- to send it literally). */
+function parseSendArgs(args) {
+  let i = 1, advanceMsgId = null, force = false;
+  while (args[i] === '--advance' || args[i] === '--force') {
+    if (args[i] === '--force') { force = true; i++; continue; }
+    const id = args[i+1];
+    if (!id || id.startsWith('--')) throw new Error(
+      '--advance requires an explicit <msgId> (the pending proposal you saw); ' +
+      'usage: wa send --advance <msgId> <number> <text>');
+    advanceMsgId = id; i += 2;
+  }
+  let rest = args.slice(i);
+  if (rest[1] === '--') rest = [rest[0], ...rest.slice(2)]; // literal body
+  else if (rest.length > 1 && (rest[rest.length-1] === '--advance' ||
+           rest[rest.length-1] === '--force')) throw new Error(
+    `trailing ${rest[rest.length-1]} would be sent as literal text; ` +
+    'flags go before the number, or use -- before the text to send it literally');
+  return { number: rest[0], text: rest.slice(1).join(' '),
+           advanceMsgId, force };
+}
 
 // ---------- JSONL helpers ----------
+function withFileLock(lockFile, fn) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try { const fd = fs.openSync(lockFile, 'wx', 0o600); fs.closeSync(fd); break; }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(lockFile).mtimeMs > 30000) { fs.unlinkSync(lockFile); continue; } } catch(_){}
+      if (Date.now() > deadline) throw new Error(`file lock timeout: ${lockFile}`);
+      const until = Date.now() + 10; while (Date.now() < until) {}
+    }
+  }
+  try { return fn(); } finally { try { fs.unlinkSync(lockFile); } catch(_){} }
+}
+const LOCKED_BASENAMES = new Set(['send-queue.jsonl','send-results.jsonl','send-cancels.jsonl','check-queue.jsonl','check-results.jsonl']);
 function appendJsonl(file, rec) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const fd = fs.openSync(file, 'a', 0o600); // N12: queue == send capability
-  try { fs.writeSync(fd, JSON.stringify(rec) + '\n'); } finally { fs.closeSync(fd); }
+  const write = () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(file, 'a', 0o600);
+    try { fs.writeSync(fd, JSON.stringify(rec) + '\n'); } finally { fs.closeSync(fd); }
+  };
+  // compact race fix: appends to send files take the same lock compact holds
+  if (LOCKED_BASENAMES.has(path.basename(file))) {
+    // U6: lock must match the compactor for THAT file group:
+    // send-* -> send-queue lock, check-* -> check-queue lock.
+    const base = path.basename(file).startsWith('check-')
+      ? 'check-queue.jsonl' : 'send-queue.jsonl';
+    return withFileLock(path.join(path.dirname(file), base) + '.compact.lock', write);
+  }
+  return write();
 }
 function readJsonl(file) {
   try {
@@ -215,7 +375,8 @@ function notifyTo(entry, { queueFile = NOTIFY_QUEUE, retryFile = NOTIFY_RETRY,
   const rec = { at: ts(), seq: nextNotifySeq(queueFile, retryFile), ...entry };
   if (entry.seq) rec.seq = entry.seq;
   logFn(`NOTIFY: ${JSON.stringify(rec)}`);
-  try {
+  try { // S5 rotate oversized notification queue
+    try { if (fs.statSync(queueFile).size > 5*1024*1024) fs.renameSync(queueFile, queueFile+'.1'); } catch(_){}
     appendJsonl(queueFile, rec);
     return true;
   } catch (e) {
@@ -247,8 +408,9 @@ function retryPendingNotifications({ queueFile = NOTIFY_QUEUE,
   // R3: flush the in-memory list first (both-disk-writes-failed case).
   if (pendingNotifyMemory.length) {
     const queuedSeqs0 = new Set(readJsonl(queueFile).map((r) => r.seq));
-    for (let i = pendingNotifyMemory.length - 1; i >= 0; i--) {
-      const rec = pendingNotifyMemory[i];
+    for (const rec of [...pendingNotifyMemory]) { // S6: FIFO order
+      const i = pendingNotifyMemory.indexOf(rec);
+      if (i < 0) continue;
       if (rec.seq && queuedSeqs0.has(rec.seq)) {
         pendingNotifyMemory.splice(i, 1); delivered++;
         if (rec.msgId) deliveredMsgIds.push(rec.msgId);
@@ -309,7 +471,7 @@ function retryPendingNotifications({ queueFile = NOTIFY_QUEUE,
  * are left to the flush to avoid duplicates. At most `maxResent`
  * most-recent candidates per run.
  */
-function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
+function reconcileNotifications({ stored, seenIds, notifications, notifyFn, lidMap = null,
                                   now = Date.now(), windowMs = RECONCILE_WINDOW_MS,
                                   rules = [], state = null, saveStateFn = null,
                                   pendingNotifyIds = [], skipIds = new Set(),
@@ -319,6 +481,10 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
   const pendingNotify = new Set(pendingNotifyIds || []);
   const candidates = [];
   for (const m of stored || []) {
+    // W1: media_update rows are bookkeeping for an already-notified
+    // message, not new messages - never re-notify them (their empty
+    // text would also clear a rule's pending proposal via decide()).
+    if (m.mediaUpdateFor || String(m.id || '').endsWith(':media')) continue;
     if (!m.id || m.fromMe || notifiedIds.has(m.id) || skipIds.has(m.id)) continue;
     if (seen.has(m.id) && !pendingNotify.has(m.id)) continue;
     if (m.jid && (m.jid.endsWith('@g.us') || m.jid === 'status@broadcast')) continue;
@@ -327,21 +493,32 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
     candidates.push(m);
   }
   let resent = 0;
+  candidates.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)); // S5 oldest first
+  const newestByRule = {};
+  const numOf = (m) => { // T1: old stored @lid rows resolve via cache
+    if (lidMap && m.jid && isLidJid(m.jid) && lidMap.byLid[numberOfJid(m.jid)])
+      return lidMap.byLid[numberOfJid(m.jid)];
+    if (lidMap && m.lid && lidMap.byLid[m.lid]) return lidMap.byLid[m.lid];
+    return m.number; };
+  for (const m of candidates) { const r=ruleForNumber(rules,numOf(m)); if(r) newestByRule[r.name]=m.id; }
   for (const m of candidates.slice(-maxResent)) {
-    const rule = ruleForNumber(rules, m.number);
+    const mNumber = numOf(m);
+    const rule = ruleForNumber(rules, mNumber);
     let entry;
     if (rule) {
       const stage = (state && state.ruleStages[rule.name]) ||
         rule.initialStage || 'confirm';
-      const d = decide(rule, stage, m.text);
+      let d; try { d = decide(rule, stage, m.text); }
+      catch(e){ d={next:stage,suggestedReply:null,errors:[`decide failed: ${e.message}`],note:'decide error'}; } // S5
       entry = { type: 'rule_message', at: m.at, reconciled: true,
-                msgId: m.id, number: m.number, text: m.text || '(非文本)',
+                ...(m.media?{media:m.media}:{}), ...(m.mediaError?{mediaError:m.mediaError}:{}),
+                msgId: m.id, number: mNumber, text: m.text || '(非文本)',
                 rule: rule.name, stage, proposedNextStage: d.next,
                 nextStage: d.next, stageAdvanced: false,
                 note: `reconciliation补发（原消息时间见 at）: ${d.note}`,
                 suggestedReply: d.suggestedReply };
       if (d.errors && d.errors.length) entry.ruleErrors = d.errors;
-      if (state) {
+      if (state && newestByRule[rule.name] === m.id) { // S5: older backfill must not overwrite newer pending
         if (!state.pendingStages) state.pendingStages = {};
         if (d.next !== stage) {
           state.pendingStages[rule.name] = {
@@ -353,6 +530,7 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
       }
     } else {
       entry = { type: 'message', at: m.at, reconciled: true, msgId: m.id,
+                ...(m.media?{media:m.media}:{}), ...(m.mediaError?{mediaError:m.mediaError}:{}),
                 number: m.number, text: m.text || '(non-text)', rule: null,
                 note: 'reconciliation补发: stored but never notified（原消息时间见 at）' };
     }
@@ -360,8 +538,9 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
     if (ok) {
       resent++;
       if (state && !state.seenIds.includes(m.id)) state.seenIds.push(m.id);
-      if (state && ok !== 'memory' && Array.isArray(state.pendingNotifyIds)) {
-        state.pendingNotifyIds = state.pendingNotifyIds.filter((x) => x !== m.id);
+      if (state && Array.isArray(state.pendingNotifyIds)) {
+        if (ok === 'memory') { if(!state.pendingNotifyIds.includes(m.id)) state.pendingNotifyIds.push(m.id); }
+        else state.pendingNotifyIds = state.pendingNotifyIds.filter((x) => x !== m.id);
       }
       if (onResent) onResent(m, entry, ok);
     }
@@ -520,9 +699,10 @@ function reloadState(state) {
   return state;
 }
 /** Explicitly advance a rule to its pending proposed stage (N6). */
-function confirmPendingStage(state, rule) {
+function confirmPendingStage(state, rule, expectedMsgId = null) {
   const pending = (state.pendingStages || {})[rule.name];
   if (!pending) return null;
+  if (expectedMsgId && pending.msgId !== expectedMsgId) return null; // S2
   state.ruleStages[rule.name] = pending.proposedNextStage;
   delete state.pendingStages[rule.name];
   return pending.proposedNextStage;
@@ -536,7 +716,10 @@ function confirmPendingStage(state, rule) {
  */
 function shouldAdvanceOnSent(pending, rec) {
   if (!pending || !rec) return false;
-  if (rec.advance === true) return true;
+  // T2: --advance is bound to the exact msgId the agent saw; a newer
+  // pending proposal is never advanced unseen.
+  if (rec.advanceMsgId) return pending.msgId === rec.advanceMsgId;
+  if (rec.advance === true) return false; // legacy unbound: never advance
   return !!pending.suggestedReply && rec.text === pending.suggestedReply;
 }
 /** Reset a rule's stage (default: its initialStage), clearing pending (N6). */
@@ -776,6 +959,361 @@ function ruleForNumber(rules, number) {
   return rules.find((r) => normalizeNumber(r.number) === n) || null;
 }
 
+// ---------- inbound media download ----------
+const MEDIA_TYPES = { imageMessage:'image', videoMessage:'video',
+                      documentMessage:'document', audioMessage:'audio',
+                      stickerMessage:'sticker' };
+const MEDIA_EXT = { 'image/jpeg':'jpg','image/png':'png','image/gif':'gif',
+  'image/webp':'webp','video/mp4':'mp4','video/3gpp':'3gp',
+  'video/quicktime':'mov','audio/ogg':'ogg','audio/mpeg':'mp3',
+  'audio/mp4':'m4a','audio/aac':'aac','audio/wav':'wav','audio/amr':'amr',
+  'application/pdf':'pdf','text/plain':'txt','application/zip':'zip',
+  'application/msword':'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document':'docx',
+  'application/vnd.ms-excel':'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'xlsx' };
+/** Unwrap ephemeral/viewOnce/documentWithCaption wrappers. */
+function unwrapMessage(m) {
+  let cur = m || {};
+  for (let i=0;i<8;i++) {
+    const inner = (cur.ephemeralMessage && cur.ephemeralMessage.message) ||
+      (cur.viewOnceMessage && cur.viewOnceMessage.message) ||
+      (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) ||
+      (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) ||
+      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message) ||
+      (cur.deviceSentMessage && cur.deviceSentMessage.message);
+    if (!inner) break;
+    cur = inner;
+  }
+  return cur;
+}
+/** Media descriptor for a message, or null for plain text. */
+function mediaInfoOf(msg) {
+  const raw = (msg && msg.message) || {};
+  // W3: viewOnce wrappers can nest inside other wrappers (e.g.
+  // ephemeral > viewOnce > image), so scan every layer, not just the
+  // top; the media part itself can also carry viewOnce:true.
+  let viewOnce = false;
+  for (let cur = raw, i = 0; cur && i < 8; i++) {
+    if (cur.viewOnceMessage || cur.viewOnceMessageV2 ||
+        cur.viewOnceMessageV2Extension) viewOnce = true;
+    const inner = (cur.ephemeralMessage && cur.ephemeralMessage.message) ||
+      (cur.viewOnceMessage && cur.viewOnceMessage.message) ||
+      (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) ||
+      (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) ||
+      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message) ||
+      (cur.deviceSentMessage && cur.deviceSentMessage.message);
+    if (!inner) break;
+    cur = inner;
+  }
+  const m = unwrapMessage(raw);
+  for (const [key,type] of Object.entries(MEDIA_TYPES)) {
+    const part = m[key];
+    if (!part) continue;
+    const mimetype = String(part.mimetype || '').split(';')[0].trim().toLowerCase();
+    // fileLength may be a Long-like {low,high} or number/string
+    let size = null;
+    const fl = part.fileLength;
+    if (typeof fl === 'number') size = fl;
+    else if (fl && typeof fl.toNumber === 'function') { try{size=fl.toNumber();}catch(e){} }
+    else if (fl && typeof fl.low === 'number') size = fl.low + (fl.high||0)*4294967296;
+    else if (fl != null && /^\d+$/.test(String(fl))) size = parseInt(String(fl),10);
+    return { type, mimetype: mimetype || null, size,
+             viewOnce: viewOnce || part.viewOnce === true,
+             fileName: part.fileName || null,
+             caption: part.caption || '' };
+  }
+  return null;
+}
+/** Extension from a whitelisted mimetype only (never sender filename). */
+function mediaExtFor(mimetype) { return MEDIA_EXT[mimetype] || 'bin'; }
+/** Safe on-disk name: msgId sanitized, no separators/traversal. */
+function mediaFileName(msgId, mimetype) {
+  const safe = String(msgId || 'unknown').replace(/[^A-Za-z0-9_-]/g,'_').replace(/^_+|_+$/g,'').slice(0,128) || 'unknown';
+  return `${safe}.${mediaExtFor(mimetype)}`;
+}
+/** Files this tool itself created in the media dir: <safeId>.<ext>
+ * (whitelisted ext) or its .tmp-<pid>-<ts> staging variant. */
+const OWN_MEDIA_RE = new RegExp('^[A-Za-z0-9_-]{1,128}\\.(' +
+  [...new Set([...Object.values(MEDIA_EXT), 'bin'])].join('|') +
+  ')(\\.tmp-\\d+-\\d+)?$');
+function isOwnMediaFileName(name) { return OWN_MEDIA_RE.test(String(name || '')); }
+/**
+ * Prune media dir: delete OWN files older than retention, return
+ * total own bytes remaining. Foreign files (WA_MEDIA_DIR may point
+ * at a shared dir) are never deleted and never counted toward the
+ * stranger quota. Stranger-media quota + retention: inbound media
+ * must not fill the disk unbounded.
+ */
+function pruneMediaDir(dir, retentionMs = MEDIA_RETENTION_MS, now = Date.now()) {
+  let total = 0;
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (e) { return 0; }
+  for (const name of names) {
+    if (!isOwnMediaFileName(name)) continue; // foreign: hands off
+    const f = path.join(dir, name);
+    try {
+      const st = fs.statSync(f);
+      if (!st.isFile()) continue;
+      if (retentionMs > 0 && now - st.mtimeMs > retentionMs) {
+        fs.unlinkSync(f); continue;
+      }
+      if (!name.includes('.tmp-')) total += st.size; // tmp: reservation covers it
+    } catch (e) { /* raced deletion */ }
+  }
+  return total;
+}
+/**
+ * In-flight stranger-media quota reservations per dir. Downloads run
+ * in the background in parallel (W2), so the on-disk total alone
+ * would let concurrent downloads each pass the quota check and
+ * overshoot together; declared sizes are reserved up front and the
+ * reservation grows with bytes actually written.
+ */
+const mediaQuotaReservations = new Map(); // dir -> Set<{bytes,seq}>
+let mediaReservationSeq = 0;
+/**
+ * Reserved bytes of downloads started BEFORE `beforeSeq` (X1).
+ * Priority by start order: counting every concurrent reservation
+ * lets a batch of under-declared files each see the others at
+ * their declared size while streaming, then all pass; counting
+ * all at commit would discard the whole batch. Earlier starters
+ * claim quota first, later ones see earlier actual bytes.
+ */
+function reservedMediaBytes(dir, except, beforeSeq = Infinity) {
+  let n = 0;
+  for (const r of mediaQuotaReservations.get(dir) || [])
+    if (r !== except && r.seq < beforeSeq) n += r.bytes;
+  return n;
+}
+/** X2: cap background media downloads (default 3, FIFO queue). */
+let mediaActiveDownloads = 0;
+const mediaDownloadWaiters = [];
+async function acquireMediaSlot(maxConcurrent) {
+  if (mediaActiveDownloads < maxConcurrent) { mediaActiveDownloads++; return; }
+  await new Promise((resolve) => mediaDownloadWaiters.push(resolve));
+  mediaActiveDownloads++;
+}
+function releaseMediaSlot() {
+  mediaActiveDownloads = Math.max(0, mediaActiveDownloads - 1);
+  const next = mediaDownloadWaiters.shift();
+  if (next) next();
+}
+/** Msg ids with a media download started / in flight in this
+ * process: X3 dedupes re-notify retries, X4 recovery skips them. */
+const mediaStartedIds = new Set();
+const mediaInFlightIds = new Set();
+/**
+ * Stream one inbound media message to MEDIA_DIR via injected
+ * deps.download(msg)->Promise<Readable|Buffer> (daemon binds Baileys
+ * downloadMediaMessage 'stream'). Chunks are counted as they arrive
+ * and written to a tmp file incrementally: exceeding maxBytes or the
+ * quota destroys the stream and deletes the tmp file, so a hostile
+ * oversize file never loads fully into memory. The timeout is a
+ * HARD deadline (W2): it races the downloader promise itself and
+ * every stream read, so a downloader that never resolves or a
+ * stream that stalls mid-file times out instead of hanging forever
+ * (checking the clock only when a chunk arrives never fires on a
+ * stalled stream). Total-dir quota (deps.totalMaxBytes, skipped
+ * when deps.quotaExempt for rule/known senders) counts on-disk own
+ * files plus in-flight reservations; retention pruning bounds
+ * stranger media on disk. Returns {type,path,mimetype,size,...} or
+ * {type,error}. Never throws: failure must not block the message.
+ */
+async function downloadInboundMedia(msg, info, deps = {}) {
+  const dir = deps.mediaDir || MEDIA_DIR;
+  const maxBytes = deps.maxBytes || MEDIA_MAX_BYTES;
+  const totalMax = deps.totalMaxBytes != null ? deps.totalMaxBytes
+                                               : MEDIA_TOTAL_MAX_BYTES;
+  const timeoutMs = deps.timeoutMs || MEDIA_DOWNLOAD_TIMEOUT_MS;
+  const base = { type: info.type, mimetype: info.mimetype };
+  if (info.viewOnce) base.viewOnce = true; // W3
+  if (info.fileName) base.fileName = info.fileName;
+  if (info.size != null && info.size > maxBytes)
+    return { ...base, error:`media too large (${info.size} bytes > ${maxBytes} cap), not downloaded` };
+  if (!deps.download) return { ...base, error:'no media downloader bound (daemon offline?)' };
+  let tmp = null;
+  let reservation = null;
+  let activeSrc = null;
+  let timedOut = false;
+  let timer = null;
+  let timeoutPromise = null;
+  // X2: queue behind the concurrency cap BEFORE starting the hard
+  // timeout, so queued downloads are not killed while waiting.
+  await acquireMediaSlot(deps.maxConcurrent || MEDIA_CONCURRENCY);
+  try {
+    timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (activeSrc && typeof activeSrc.destroy === 'function') {
+          try { activeSrc.destroy(); } catch (e) {}
+        }
+        reject(new Error(`media download timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    // The race loser must not surface as an unhandled rejection.
+    timeoutPromise.catch(() => {});
+    fs.mkdirSync(dir, { recursive:true, mode:0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch(e){}
+    const used = pruneMediaDir(dir, deps.retentionMs != null
+      ? deps.retentionMs : MEDIA_RETENTION_MS, deps.now || Date.now());
+    if (!deps.quotaExempt && totalMax > 0) {
+      reservation = { bytes: Math.min(info.size || 0, maxBytes),
+                      seq: ++mediaReservationSeq };
+      if (used + reservedMediaBytes(dir, null, reservation.seq) +
+          reservation.bytes > totalMax)
+        return { ...base, error:`media quota exceeded (${used} bytes stored, ` +
+          `${totalMax} total cap), not downloaded` };
+      if (!mediaQuotaReservations.has(dir))
+        mediaQuotaReservations.set(dir, new Set());
+      mediaQuotaReservations.get(dir).add(reservation);
+    }
+    const file = path.join(dir, mediaFileName(msg.key && msg.key.id, info.mimetype));
+    if (!path.resolve(file).startsWith(path.resolve(dir) + path.sep))
+      return { ...base, error:'media path escaped media dir, refused' };
+    tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+    const downloadPromise = Promise.resolve().then(() => deps.download(msg));
+    // If the deadline wins, destroy the stream when it finally shows.
+    downloadPromise.then((src) => {
+      if (timedOut && src && typeof src.destroy === 'function') {
+        try { src.destroy(); } catch (e) {}
+      }
+    }, () => {});
+    const src = await Promise.race([downloadPromise, timeoutPromise]);
+    activeSrc = src;
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    let written = 0;
+    try {
+      const chunks = Buffer.isBuffer(src) ? [src] : src;
+      if (!chunks || (typeof chunks[Symbol.asyncIterator] !== 'function' &&
+                      !Array.isArray(chunks)))
+        throw new Error('media download returned no stream');
+      const it = Array.isArray(chunks)
+        ? chunks[Symbol.iterator]() : chunks[Symbol.asyncIterator]();
+      for (;;) {
+        const step = await Promise.race([
+          Promise.resolve().then(() => it.next()), timeoutPromise]);
+        if (step.done) break;
+        const buf = Buffer.isBuffer(step.value) ? step.value
+                                                : Buffer.from(step.value);
+        written += buf.length;
+        if (reservation) reservation.bytes = Math.max(reservation.bytes, written);
+        if (written > maxBytes) {
+          if (src && typeof src.destroy === 'function') src.destroy();
+          throw new Error(`media too large (>${maxBytes} cap while streaming), discarded`);
+        }
+        if (!deps.quotaExempt && totalMax > 0 &&
+            used + reservedMediaBytes(dir, reservation, reservation.seq) +
+            written > totalMax) {
+          if (src && typeof src.destroy === 'function') src.destroy();
+          throw new Error(`media quota exceeded (${totalMax} total cap), discarded`);
+        }
+        fs.writeSync(fd, buf);
+      }
+    } finally { fs.closeSync(fd); }
+    if (!written) throw new Error('media download returned no data');
+    if (!deps.quotaExempt && totalMax > 0) {
+      // X1: final quota gate, recomputed fresh at commit. The
+      // streaming check used the stale start-of-download `used`
+      // and peers' declared sizes, so a batch of under-declared
+      // concurrent files could all pass and overshoot together.
+      // Synchronous check+rename: no await in between, so no
+      // concurrent commit can interleave. Earlier starters'
+      // reservations count (priority), later ones do not.
+      const usedNow = pruneMediaDir(dir, deps.retentionMs != null
+        ? deps.retentionMs : MEDIA_RETENTION_MS, deps.now || Date.now());
+      if (usedNow + reservedMediaBytes(dir, reservation, reservation.seq) +
+          written > totalMax)
+        throw new Error(`media quota exceeded (${totalMax} total cap), discarded`);
+    }
+    fs.renameSync(tmp, file); tmp = null;
+    try { fs.chmodSync(file, 0o600); } catch(e){}
+    return { ...base, path: file, size: written };
+  } catch (e) {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch(_){} }
+    const msgText = /too large|quota|timed out|no data|no stream/.test(e.message)
+      ? e.message : `media download failed: ${e.message}`;
+    return { ...base, error: msgText };
+  } finally {
+    releaseMediaSlot(); // X2
+    if (timer) clearTimeout(timer);
+    if (reservation && mediaQuotaReservations.has(dir)) {
+      mediaQuotaReservations.get(dir).delete(reservation);
+      if (!mediaQuotaReservations.get(dir).size)
+        mediaQuotaReservations.delete(dir);
+    }
+  }
+}
+/**
+ * Pending-media recovery: a message stored media:pending whose
+ * download never landed a media_update row (daemon died / was
+ * killed mid-download) would stay pending forever - the raw media
+ * key is not stored, so it cannot resume. Mark it media_failed
+ * (store update row + notification) so the agent/user knows to ask
+ * for a resend instead of waiting. Only rows older than staleMs are
+ * touched (periodic runs must not race an in-flight download, which
+ * the hard timeout bounds); startup passes staleMs=0 because no
+ * download from a previous process can still be running.
+ * Idempotent: rows with an update row are skipped.
+ */
+function recoverPendingMedia({ stored, storeFn, notifyFn,
+                               now = Date.now(),
+                               staleMs = MEDIA_DOWNLOAD_TIMEOUT_MS + 30000,
+                               inFlightIds = mediaInFlightIds,
+                               logFn = log }) {
+  const updated = new Set((stored || [])
+    .filter((m) => m.mediaUpdateFor).map((m) => m.mediaUpdateFor));
+  let recovered = 0;
+  for (const m of stored || []) {
+    if (!m.id || m.fromMe || m.mediaUpdateFor) continue;
+    if (!m.media || m.media.status !== 'pending') continue;
+    if (updated.has(m.id)) continue;
+    // X4: a download still running in THIS process (queued behind
+    // the concurrency cap, or started late after a slow auto-reply)
+    // is not orphaned however old the store row is.
+    if (inFlightIds && inFlightIds.has(m.id)) continue;
+    const atMs = Date.parse(m.at || '');
+    if (!atMs || now - atMs < staleMs) continue;
+    const mediaError = 'media download interrupted (daemon restart or ' +
+      'timeout); raw media key not stored, cannot resume - ask sender to resend';
+    const media = { type: m.media.type, mimetype: m.media.mimetype || null,
+                    status: 'failed',
+                    ...(m.media.viewOnce ? { viewOnce: true } : {}),
+                    ...(m.media.fileName ? { fileName: m.media.fileName } : {}) };
+    // X4: notify FIRST. Writing the update row first made a
+    // failed/false notification unrecoverable (the row marks the
+    // id updated, so no later run ever re-notifies). Notify-first
+    // worst case duplicates the notice if the store then fails.
+    let notified;
+    try {
+      notified = notifyFn({ type: 'media_failed', msgId: m.id,
+                 number: m.number,
+                 ...(m.lid ? { lid: m.lid } : {}), media, mediaError,
+                 text: m.text || `(${m.media.type})`, rule: null,
+                 recovered: true,
+                 note: '媒体下载中断已恢复标记失败，见 mediaError' });
+    } catch (e) {
+      logFn(`pending media recovery notify failed for ${m.id}: ${e.message}`);
+      continue;
+    }
+    if (!notified) {
+      logFn(`pending media recovery notify returned false for ${m.id}; will retry`);
+      continue;
+    }
+    try {
+      storeFn({ id: `${m.id}:media`, mediaUpdateFor: m.id, jid: m.jid,
+                number: m.number, ...(m.lid ? { lid: m.lid } : {}),
+                fromMe: false, at: ts(), text: '', media, mediaError,
+                recovered: true });
+    } catch (e) {
+      logFn(`pending media recovery store failed for ${m.id}: ${e.message}`);
+      continue;
+    }
+    recovered++;
+  }
+  return recovered;
+}
+
 // ---------- incoming message handling (at-least-once, P0-3) ----------
 /**
  * Process one incoming message with injected deps (testable).
@@ -794,12 +1332,93 @@ function ruleForNumber(rules, number) {
 async function handleIncoming(msg, deps) {
   const jid = msg.key.remoteJid || '';
   const id = msg.key.id;
-  const number = numberOfJid(jid);
+  // T1: @lid inbound resolves to the phone number (senderPn / cache)
+  const lidMap = deps.lidMap || loadLidMap();
+  const resolved = resolveIncoming(msg, lidMap);
+  const number = resolved.number;
+  if (resolved.learned && deps.saveLidMap) { try{deps.saveLidMap(lidMap);}catch(e){} }
+  else if (resolved.learned) { try{saveLidMap(lidMap);}catch(e){} }
   const text = textOf(msg);
   if (deps.state.seenIds.includes(id)) return 'duplicate';
+  // Media: store+notify FIRST with media:pending, download after
+  // (a crash/hang during the up-to-60s download must not lose the
+  // message); completion appends a media_update store row and a
+  // media_ready/media_failed notification carrying the path.
+  // viewOnce media is NOT downloaded by default (sender intent):
+  // recorded as received only, WA_MEDIA_VIEWONCE=1 overrides.
+  const mediaInfo = mediaInfoOf(msg);
+  const viewOnceBlocked = !!(mediaInfo && mediaInfo.viewOnce &&
+    !MEDIA_VIEWONCE_DOWNLOAD && !deps.downloadViewOnce);
+  const mediaDownloadable = !!(mediaInfo && !msg.key.fromMe &&
+    MEDIA_DOWNLOAD_ENABLED && !viewOnceBlocked);
+  let mediaFields = {};
+  if (mediaInfo) {
+    const mBase = { type: mediaInfo.type, mimetype: mediaInfo.mimetype,
+                    ...(mediaInfo.viewOnce ? { viewOnce: true } : {}),
+                    ...(mediaInfo.fileName ? { fileName: mediaInfo.fileName } : {}) };
+    if (mediaDownloadable) mediaFields = { media: { ...mBase, status: 'pending' } };
+    else mediaFields = { media: mBase,
+      mediaError: msg.key.fromMe ? 'own message, not downloaded'
+        : viewOnceBlocked ? 'viewOnce media received, not downloaded by default (WA_MEDIA_VIEWONCE=1 to download)'
+        : 'media download disabled (WA_MEDIA_DOWNLOAD=0)' };
+  }
+  const finishMedia = async () => {
+    if (!mediaDownloadable) return;
+    const rule0 = ruleForNumber(deps.rules, number);
+    const media = await downloadInboundMedia(msg, mediaInfo,
+      { download: deps.downloadMedia, mediaDir: deps.mediaDir,
+        maxBytes: deps.mediaMaxBytes, totalMaxBytes: deps.mediaTotalMaxBytes,
+        retentionMs: deps.mediaRetentionMs, timeoutMs: deps.mediaTimeoutMs,
+        quotaExempt: !!rule0 }); // known/rule senders exempt from stranger quota
+    const fields = media.path
+      ? { media: { type:media.type, path:media.path, mimetype:media.mimetype,
+                   size:media.size, status:'ready',
+                   ...(media.viewOnce?{viewOnce:true}:{}),
+                   ...(media.fileName?{fileName:media.fileName}:{}) } }
+      : { media: { type:media.type, mimetype:media.mimetype, status:'failed',
+                   ...(media.viewOnce?{viewOnce:true}:{}),
+                   ...(media.fileName?{fileName:media.fileName}:{}) },
+          mediaError: media.error };
+    if (media.error) deps.log(`media ${mediaInfo.type} from ${number}: ${media.error}`);
+    else deps.log(`media ${mediaInfo.type} from ${number} saved: ${media.path} (${media.size} bytes)`);
+    try {
+      deps.store({ id: `${id}:media`, mediaUpdateFor: id, jid, number,
+                   ...(resolved.lid?{lid:resolved.lid}:{}), fromMe:false,
+                   at: ts(), text: '', ...fields });
+    } catch (e) { deps.log(`media update store failed for ${id}: ${e.message}`); }
+    try {
+      deps.notify({ type: media.path ? 'media_ready' : 'media_failed',
+                    msgId: id, number,
+                    ...(resolved.lid?{lid:resolved.lid}:{}), ...fields,
+                    text: text || `(${mediaInfo.type})`, rule: rule0 ? rule0.name : null,
+                    note: media.path ? '媒体已下载，路径见 media.path'
+                                     : '媒体下载失败，见 mediaError' });
+    } catch (e) { deps.log(`media notify failed for ${id}: ${e.message}`); }
+  };
+  // W2: download in the BACKGROUND. Store+notify already happened
+  // (pending), and awaiting the download here would block every
+  // later message in the same upsert batch behind one slow/stalled
+  // file. The promise is tracked in deps.mediaTasks when supplied
+  // (tests / shutdown accounting); failures land as media_failed.
+  const startMedia = () => {
+    if (!mediaDownloadable) return null;
+    // X3: download even when the message notification failed, but
+    // only once per msg id - reconciliation re-runs handleIncoming
+    // for the un-notified message and must not download twice.
+    const started = deps.mediaStartedIds || mediaStartedIds;
+    if (started.has(id)) return null;
+    started.add(id);
+    mediaInFlightIds.add(id); // X4: recovery skips in-flight
+    const task = finishMedia().catch((e) => {
+      try { deps.log(`media background task failed for ${id}: ${e.message}`); }
+      catch (_) {}
+    }).finally(() => mediaInFlightIds.delete(id));
+    if (Array.isArray(deps.mediaTasks)) deps.mediaTasks.push(task);
+    return task;
+  };
   if (!deps.storedIds || !deps.storedIds.has(id)) {
     try {
-      deps.store({ id, jid, number, fromMe: !!msg.key.fromMe, at: ts(), text });
+      deps.store({ id, jid, number, ...(resolved.lid?{lid:resolved.lid}:{}), fromMe: !!msg.key.fromMe, at: ts(), text, ...mediaFields });
     } catch (e) {
       // R3: store itself failed (disk full): reconciliation cannot
       // find a message that never landed, so keep the raw message in
@@ -836,16 +1455,21 @@ async function handleIncoming(msg, deps) {
   const rule = ruleForNumber(deps.rules, number);
   if (!rule) {
     const ok = deps.notify({ type: 'message', msgId: id, number,
-                             text: text || '(non-text)', rule: null,
-                             note: '无规则匹配，仅落盘，转告用户' });
-    if (!ok) return 'notify-failed'; // stay unseen; reconcile补发
+                             ...(resolved.lid?{lid:resolved.lid}:{}), ...mediaFields,
+                             text: text || (mediaInfo ? `(${mediaInfo.type})` : '(non-text)'), rule: null,
+                             note: resolved.unresolved
+                               ? '无规则匹配，仅落盘，转告用户（发送者为未映射 LID，号码未知）'
+                               : '无规则匹配，仅落盘，转告用户' });
+    if (!ok) { startMedia(); return 'notify-failed'; } // X3: media still downloads; stay unseen
     markSeen(ok);
+    startMedia(); // W2: background, do not block the batch
     return 'notified';
   }
   const stage = deps.state.ruleStages[rule.name] || rule.initialStage || 'confirm';
   const d = decide(rule, stage, text);
   const entry = { type: 'rule_message', msgId: id, number,
-                  text: text || '(非文本)', rule: rule.name, stage,
+                  ...(resolved.lid?{lid:resolved.lid}:{}), ...mediaFields,
+                  text: text || (mediaInfo ? `(${mediaInfo.type})` : '(非文本)'), rule: rule.name, stage,
                   proposedNextStage: d.next, nextStage: d.next,
                   stageAdvanced: false, note: d.note,
                   suggestedReply: d.suggestedReply };
@@ -866,6 +1490,7 @@ async function handleIncoming(msg, deps) {
   const notifyResult = deps.notify(entry);
   if (!notifyResult) {
     deps.saveState(); // persist pending overwrite; message stays unseen
+    startMedia(); // X3: media still downloads despite notify failure
     return 'notify-failed';
   }
   deps.state.history.push({ at: ts(), rule: rule.name, id, incoming: text,
@@ -897,11 +1522,15 @@ async function handleIncoming(msg, deps) {
                     suggestedReply: d.reply, error: e.message });
     }
   }
+  startMedia(); // W2: background, do not block the batch
   return 'notified';
 }
 
 // ---------- send queue (P0-1, N1/N2) ----------
 function validateSendNumber(number) {
+  // U3: lid:<digits> addresses an unmapped LID conversation directly.
+  const lidM = /^lid:(\d{7,20})$/.exec(String(number||'').trim());
+  if (lidM) return 'lid:' + lidM[1];
   const n = normalizeNumber(number);
   if (!/^\d{7,15}$/.test(n)) {
     throw new Error(`invalid phone number ${JSON.stringify(number)} (need 7-15 digits, international format)`);
@@ -913,7 +1542,8 @@ function enqueueSend(number, text, queueFile = SEND_QUEUE, now = Date.now(),
   const rec = { id: crypto.randomUUID(), at: new Date(now).toISOString(),
                 expiresAt: new Date(now + SEND_TTL_MS).toISOString(),
                 number: validateSendNumber(number), text };
-  if (opts.advance) rec.advance = true; // R5 explicit stage advance
+  if (opts.advanceMsgId) { rec.advance = true; rec.advanceMsgId = opts.advanceMsgId; } // T2 bound
+  if (opts.force) rec.force = true; // S1
   appendJsonl(queueFile, rec);
   return rec;
 }
@@ -980,7 +1610,7 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
   // Recent successful sends, for dedup (queue time of the original).
   const recentSent = [];
   for (const r of results) {
-    if (!r.ok) continue;
+    if (!r.ok && !r.uncertain) continue; // S1: timed-out may have landed
     const q = queue.find((x) => x.id === r.id);
     if (q) recentSent.push({ number: q.number, text: q.text, at: Date.parse(q.at) || 0, id: q.id });
   }
@@ -1011,7 +1641,10 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     if (now < haltState.nextRetryAt) { out.halted = true; return out; }
     for (const [id, receipt] of [...memory.entries()]) {
       if (done.has(id)) { memory.delete(id); continue; }
-      try { writeResult(receipt); memory.delete(id); out.skipped++; }
+      try { writeResult(receipt); memory.delete(id); out.skipped++;
+        const qrec = queue.find((x)=>x.id===id); // S4
+        if (qrec && receipt.ok && onSent) { try{await onSent(qrec,receipt);}catch(e){logFn(`onSent hook failed: ${e.message}`);} }
+      }
       catch (e) { halt(receipt, e); return out; }
     }
     receiptWritten();
@@ -1023,7 +1656,10 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     if (done.has(rec.id)) { out.skipped++; continue; }
     if (memory.has(rec.id)) {
       // Already sent/failed in this process; only the receipt is owed.
-      try { writeResult(memory.get(rec.id)); memory.delete(rec.id); out.skipped++; receiptWritten(); }
+      const owed = memory.get(rec.id);
+      try { writeResult(owed); memory.delete(rec.id); out.skipped++; receiptWritten();
+        if (owed.ok && onSent) { try{await onSent(rec,owed);}catch(e){logFn(`onSent hook failed: ${e.message}`);} } // S4
+      }
       catch (e) { halt(rec, e); break; }
       continue;
     }
@@ -1046,8 +1682,8 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
                    error: `expired in queue (TTL ${SEND_TTL_MS}ms), not sent` };
       out.expired++;
     } else {
-      const dup = recentSent.find((r) => r.number === rec.number &&
-        r.text === rec.text && Math.abs(queuedAt - r.at) <= SEND_DEDUP_MS);
+      const dup = rec.force ? null : recentSent.find((r) => r.number === rec.number &&
+        r.text === rec.text && Math.abs(queuedAt - r.at) <= SEND_DEDUP_MS); // S1 --force bypasses
       if (dup) {
         terminal = { ok: false, deduped: true, duplicateOf: dup.id,
                      error: 'duplicate of a recent identical send, not sent again' };
@@ -1066,13 +1702,19 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     const jid = jidOf(rec.number);
     let messageId;
     try {
-      messageId = await send(jid, rec.text);
+      // T3: sender re-checks this after any lookup, before sending
+      messageId = await send(jid, rec.text, { isCancelled: () =>
+        Date.now() > expiresAt ||
+        readJsonl(cancelsFile).some((r)=>r.id===rec.id) });
     } catch (e) {
       const receipt = { id: rec.id, at: ts(), ok: false,
-                        number: rec.number, error: e.message };
+                        number: rec.number, error: e.message,
+                        ...(e.uncertain ? { uncertain: true } : {}),
+                        ...(e.code ? { code: e.code } : {}) };
       memory.set(rec.id, receipt); // terminal in this process either way
       try { writeResult(receipt); memory.delete(rec.id); receiptWritten(); }
       catch (e2) { halt(rec, e2); break; }
+      if (e.uncertain) recentSent.push({number:rec.number,text:rec.text,at:queuedAt,id:rec.id});
       logFn(`queued send FAILED to ${rec.number}: ${e.message}`);
       out.failed++;
       continue;
@@ -1108,7 +1750,11 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
  * rewriting and merges anything appended meanwhile, so a concurrent
  * `wa send` is never lost.
  */
-function compactSendFiles({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
+function compactSendFiles(opts = {}) {
+  const lockBase = (opts.queueFile || SEND_QUEUE) + '.compact.lock';
+  return withFileLock(lockBase, () => compactSendFilesLocked(opts));
+}
+function compactSendFilesLocked({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
                             cancelsFile = SEND_CANCELS,
                             maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
   const cutoff = now - maxAgeMs;
@@ -1151,7 +1797,8 @@ function compactSendFiles({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
  * re-scan is 401.
  */
 const MAX_CONSECUTIVE_500 = 5;
-function classifyDisconnect(code, streak500 = 0) {
+const MAX_500_DURATION_MS = 12 * 60 * 1000; // S3
+function classifyDisconnect(code, streak500 = 0, streak500Ms = 0) {
   switch (code) {
     case 440: return { action: 'stop', alert: 'connection_replaced',
       exitCode: EXIT_TERMINAL,
@@ -1160,7 +1807,7 @@ function classifyDisconnect(code, streak500 = 0) {
       exitCode: EXIT_TERMINAL,
       reason: 'forbidden (403, possibly banned/restricted); stopping, human must check the account' };
     case 500:
-      if (streak500 >= MAX_CONSECUTIVE_500) {
+      if (streak500 >= MAX_CONSECUTIVE_500 && streak500Ms >= MAX_500_DURATION_MS) { // S3 both
         return { action: 'stop', alert: 'repeated_500',
           exitCode: EXIT_REPEATED_500,
           reason: `${streak500} consecutive disconnects with code 500; stopping for a human check. ` +
@@ -1168,8 +1815,8 @@ function classifyDisconnect(code, streak500 = 0) {
                   'only 401 means the session is really logged out' };
       }
       return { action: 'retry', alert: null,
-        reason: `connection closed, code=500 (generic/bad-session, retryable; ` +
-                `consecutive 500s: ${streak500}/${MAX_CONSECUTIVE_500})` };
+        reason: `connection closed, code=500 (retryable; consecutive ${streak500}, ` +
+                `${Math.round(streak500Ms/1000)}s/${MAX_500_DURATION_MS/1000}s before stopping)` };
     case 401: return { action: 'stop', alert: 'logged_out',
       exitCode: EXIT_LOGGED_OUT,
       reason: 'logged out (401); delete data/auth and re-scan with wa login' };
@@ -1261,7 +1908,7 @@ async function connect({ onMessage, onSock } = {}) {
   let backoffMs = 2000;
   let connectedAt = null;
   let stableTimer = null;
-  let streak500 = 0; // R1
+  let streak500 = 0; let first500At = null; // R1/S3
   let streak515 = 0; // R8
   const alerter = createConnectionAlerter({});
 
@@ -1295,7 +1942,7 @@ async function connect({ onMessage, onSock } = {}) {
           }
           if (connection === 'open') {
             connectedAt = Date.now();
-            streak500 = 0;
+            streak500 = 0; first500At = null;
             streak515 = 0;
             log(`WhatsApp connected as ${sock.user ? sock.user.id : 'unknown'}`);
             alerter.recordSuccess(); // R8: does not clear until stable
@@ -1315,9 +1962,11 @@ async function connect({ onMessage, onSock } = {}) {
             connectedAt = null;
             const code = lastDisconnect && lastDisconnect.error &&
               lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
+            if (code === 500 && !first500At) first500At = Date.now();
+            if (code !== 500) first500At = null;
             streak500 = next500Streak(streak500, code);
             streak515 = next515Streak(streak515, code);
-            const cls = classifyDisconnect(code, streak500);
+            const cls = classifyDisconnect(code, streak500, first500At ? Date.now()-first500At : 0);
             if (cls.action === 'stop') {
               log(`terminal disconnect: ${cls.reason}`);
               notify({ type: cls.alert, text: `WhatsApp 连接终止：${cls.reason}` });
@@ -1365,9 +2014,12 @@ async function connect({ onMessage, onSock } = {}) {
 
 function textOf(msg) {
   const m = msg.message || {};
-  return m.conversation ||
-    (m.extendedTextMessage && m.extendedTextMessage.text) ||
-    (m.imageMessage && m.imageMessage.caption) || '';
+  const u = unwrapMessage(m);
+  return u.conversation ||
+    (u.extendedTextMessage && u.extendedTextMessage.text) ||
+    (u.imageMessage && u.imageMessage.caption) ||
+    (u.videoMessage && u.videoMessage.caption) ||
+    (u.documentMessage && u.documentMessage.caption) || '';
 }
 
 // ---------- commands ----------
@@ -1422,7 +2074,7 @@ async function cmdSend(number, text, opts = {}) {
     return;
   }
   if (!number || !text) {
-    console.error('usage: wa send [--advance] <number> <text>');
+    console.error('usage: wa send [--advance <msgId>] [--force] <number> <text>');
     process.exit(2);
   }
   try { validateSendNumber(number); } catch (e) {
@@ -1435,8 +2087,24 @@ async function cmdSend(number, text, opts = {}) {
     console.error('a second socket on the same session would kick the daemon and may lose messages.)');
     process.exit(3);
   }
+  // T2: --advance must name the pending proposal msgId the agent saw;
+  // no pending / mismatched msgId refuses enqueue (nothing sent).
+  const advanceMsgId = opts.advanceMsgId || null;
+  if (advanceMsgId) {
+    const rule = ruleForNumber(loadRules(), number);
+    const pending = rule && (loadState().pendingStages || {})[rule.name];
+    if (!pending) {
+      console.error(`--advance ${advanceMsgId}: no pending proposal for ${number}; refusing to enqueue`);
+      process.exit(2);
+    }
+    if (pending.msgId !== advanceMsgId) {
+      console.error(`--advance ${advanceMsgId}: pending proposal is ${pending.msgId} ` +
+        '(a newer message arrived); re-read it before advancing. Refusing to enqueue.');
+      process.exit(2);
+    }
+  }
   const rec = enqueueSend(number, text, SEND_QUEUE, Date.now(),
-                          { advance: !!opts.advance });
+                          { advanceMsgId, force: !!opts.force });
   console.log(`queued send ${rec.id} to ${rec.number} via watch daemon (pid ${pid}), waiting for receipt...`);
   const timeoutMs = parseInt(process.env.WA_SEND_TIMEOUT_MS, 10) || 60000;
   const result = await waitSendResult(rec.id, { timeoutMs });
@@ -1456,16 +2124,47 @@ async function cmdSend(number, text, opts = {}) {
   process.exit(0);
 }
 
+async function cmdCheck(number) {
+  if (!number) { console.error('usage: wa check <number>'); process.exit(2); }
+  try { validateSendNumber(number); } catch(e){ console.error(e.message); process.exit(2); }
+  const pid = watchPid();
+  if (!pid) { console.error('wa watch is not running'); process.exit(3); }
+  const rec = { id: crypto.randomUUID(), at: ts(), number: validateSendNumber(number) };
+  appendJsonl(CHECK_QUEUE, rec);
+  const result = await waitSendResult(rec.id, { resultsFile: CHECK_RESULTS, timeoutMs: 30000 });
+  if (!result) { console.error('no check result within 30s'); process.exit(4); }
+  console.log(JSON.stringify(result));
+  // T5/T6: exists=0, definite not-on-WhatsApp=1, unknown/error=5
+  process.exit(result.exists ? 0 : (result.exists === false ? 1 : 5));
+}
 function printMessages(list) {
+  // Merge media_update rows into their original message (pending ->
+  // ready/failed with path); update rows themselves are not printed.
+  const byId = new Map(list.filter((m)=>!m.mediaUpdateFor).map((m)=>[m.id,m]));
+  for (const u of list) if (u.mediaUpdateFor && byId.has(u.mediaUpdateFor)) {
+    const orig = byId.get(u.mediaUpdateFor);
+    orig.media = u.media; orig.mediaError = u.mediaError;
+  }
+  list = list.filter((m)=>!m.mediaUpdateFor);
   if (!list.length) { console.log('(no stored messages)'); return; }
   for (const m of list) {
-    console.log(`${m.at} ${m.fromMe ? '->' : '<-'} ${m.number} ${JSON.stringify(m.text || '(non-text)')}`);
+    const mediaNote = m.media
+      ? ` [media:${m.media.type}${m.media.path ? ' ' + m.media.path : ''}]` +
+        (m.mediaError ? ` [mediaError: ${m.mediaError}]` : '')
+      : '';
+    console.log(`${m.at} ${m.fromMe ? '->' : '<-'} ${m.number} ${JSON.stringify(m.text || '(non-text)')}${mediaNote}`);
   }
 }
 function cmdInbox(limit) { printMessages(readStore().slice(-limit)); }
 function cmdRead(number, limit) {
-  const n = normalizeNumber(number);
-  printMessages(readStore().filter((m) => m.number === n).slice(-limit));
+  const lidArg = /^lid:(\d+)$/.exec(String(number||'').trim());
+  const n = lidArg ? lidArg[1] : normalizeNumber(number);
+  const map = loadLidMap(); // T1: phone <-> LID both find the thread
+  const phone = map.byLid[n] || n;
+  const lid = map.byNumber[phone] ? numberOfJid(map.byNumber[phone]) : null;
+  printMessages(readStore().filter((m) =>
+    m.number === phone || m.number === n || m.number === 'lid:' + n ||
+    (lid && (m.lid === lid || m.number === lid))).slice(-limit));
 }
 
 function cmdRules(sub, arg, arg2) {
@@ -1490,10 +2189,14 @@ function cmdRules(sub, arg, arg2) {
     }
     const state = loadState();
     if (sub === 'confirm') {
-      const stage = confirmPendingStage(state, rule);
+      const pending0 = (state.pendingStages || {})[rule.name];
+      const stage = confirmPendingStage(state, rule, arg2 || null); // T2 msgId-bound
       if (!stage) {
-        console.log(`rule ${rule.name}: no pending proposed stage to confirm ` +
-                    `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
+        console.log(pending0 && arg2 && pending0.msgId !== arg2
+          ? `rule ${rule.name}: pending proposal is ${pending0.msgId}, not ${arg2}; NOT advanced (re-read first)`
+          : `rule ${rule.name}: no pending proposed stage to confirm ` +
+            `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
+        if (pending0 && arg2 && pending0.msgId !== arg2) process.exit(2);
         return;
       }
       saveState(state);
@@ -1524,7 +2227,28 @@ function cmdRules(sub, arg, arg2) {
   for (const e of errors) console.log(`RULE ERROR: ${e}`);
 }
 
+/** T6: drop check queue/results older than maxAgeMs. */
+function compactCheckFiles(opts = {}) { // U6 same lock discipline as send files
+  const lockBase = (opts.queueFile || CHECK_QUEUE) + '.compact.lock';
+  return withFileLock(lockBase, () => compactCheckFilesLocked(opts));
+}
+function compactCheckFilesLocked({ queueFile = CHECK_QUEUE, resultsFile = CHECK_RESULTS,
+                             maxAgeMs = 24*60*60*1000, now = Date.now() } = {}) {
+  let dropped = 0;
+  for (const file of [queueFile, resultsFile]) {
+    const rows = readJsonl(file);
+    const keep = rows.filter((r)=> now - (Date.parse(r.at)||now) <= maxAgeMs);
+    if (keep.length !== rows.length) {
+      dropped += rows.length - keep.length;
+      fs.writeFileSync(file, keep.map((r)=>JSON.stringify(r)).join('\n') +
+        (keep.length ? '\n' : ''), { mode:0o600 });
+    }
+  }
+  return { dropped };
+}
+
 async function cmdWatch() {
+  const daemonStartedAt = Date.now(); // S6/R6 at process start
   let releaseLock;
   try {
     releaseLock = acquireWatchLock();
@@ -1574,8 +2298,22 @@ async function cmdWatch() {
     notify({ type: 'rule_error', text: `规则配置错误：${e}` });
   }
 
-  const daemonStartedAt = Date.now(); // R6: pre-start queue entries expire
   const incomingRetryQueue = []; // R3: store-failed raw messages
+  const lidMap = loadLidMap(); // T1/T4 mapping+lookup cache
+  const persistLidMap = () => { try { saveLidMap(lidMap); }
+    catch(e){ log(`lid-map save failed: ${e.message}`); } };
+  // Seed cache from stored @lid rows that already resolved + sent rows
+  for (const m of stored) if (!m.fromMe && m.lid && m.number && m.number !== m.lid && !String(m.number).startsWith('lid:'))
+    rememberMapping(lidMap, m.number, m.lid + '@lid');
+  const checkLimiter = createRateLimiter(CHECK_PER_HOUR, 60*60*1000); // T4
+  const firstContactLimiter = createRateLimiter(FIRST_CONTACT_PER_DAY, 24*60*60*1000);
+  // U2: persisted across restarts (lid-map firstContacts timestamps)
+  for (const t of (lidMap.firstContacts||[])) if (Date.now()-t < 24*60*60*1000) firstContactLimiter.record(t);
+  const recordFirstContact = () => { const now=Date.now(); firstContactLimiter.record(now);
+    lidMap.firstContacts = [...(lidMap.firstContacts||[]), now].filter((t)=>now-t<24*60*60*1000); persistLidMap(); };
+  const knownNumbers = new Set(stored.map((m)=>m.number).filter((n)=>n && !String(n).startsWith('lid:')));
+  const knownLids = new Set(stored.flatMap((m)=>[m.lid,
+    String(m.number||'').startsWith('lid:') ? m.number.slice(4) : null]).filter(Boolean));
   let currentSock = null;
   let connected = false;
   let lastConnectedAt = null;
@@ -1594,10 +2332,16 @@ async function cmdWatch() {
       stored: readStore(), seenIds: state.seenIds,
       notifications: readJsonl(NOTIFY_QUEUE), notifyFn: notify,
       rules, state, saveStateFn: () => saveState(state),
-      pendingNotifyIds: state.pendingNotifyIds,
+      pendingNotifyIds: state.pendingNotifyIds, lidMap,
       skipIds: pendingNotifyMsgIds() });
     if (resent) log(`${label} reconciliation re-notified ${resent} message(s)`);
     return resent;
+  };
+  const runMediaRecovery = (label, staleMs) => {
+    const n = recoverPendingMedia({ stored: readStore(),
+      storeFn: storeMessage, notifyFn: notify, staleMs, logFn: log });
+    if (n) log(`${label} pending-media recovery marked ${n} download(s) failed`);
+    return n;
   };
 
   // N3/R3/R4: deliver persisted+memory notify retries, then reconcile
@@ -1609,6 +2353,8 @@ async function cmdWatch() {
       log(`notify retry on startup: delivered=${r.delivered} remaining=${r.remaining}`);
     }
     runReconcile('startup');
+    // No download from a previous process can still be running.
+    runMediaRecovery('startup', 0);
   } catch (e) { log(`startup notify reconciliation failed: ${e.message}`); }
   try { compactSendFiles({}); } catch (e) { log(`send file compaction failed: ${e.message}`); }
 
@@ -1633,6 +2379,7 @@ async function cmdWatch() {
           await handleIncoming(msg, {
             rules, state, storedIds, store: storeMessage, notify, log,
             saveState: () => saveState(state), send: sendViaSock,
+            lidMap, saveLidMap: persistLidMap, downloadMedia: downloadMediaViaSock,
             retryQueue: incomingRetryQueue });
         } catch (e) {
           log(`incoming retry failed: ${e.message}`);
@@ -1644,29 +2391,106 @@ async function cmdWatch() {
     }
     try { runReconcile('periodic'); }
     catch (e) { log(`periodic reconciliation failed: ${e.message}`); }
+    try { runMediaRecovery('periodic'); } // stale pending only
+    catch (e) { log(`periodic pending-media recovery failed: ${e.message}`); }
   }, 30000);
   setInterval(() => {
     try { compactSendFiles({}); } catch (e) {
       log(`send file compaction failed: ${e.message}`); }
   }, 60 * 60 * 1000);
 
-  const sendViaSock = async (jid, text) => {
+  // Media download via Baileys; reuploadRequest lets WhatsApp
+  // re-upload expired media. Timeout race: a hung download must not
+  // wedge message handling (failure is recorded, message proceeds).
+  // Stream (never buffer): downloadInboundMedia counts chunks and
+  // destroys the stream past the cap. ctx.logger is REQUIRED by
+  // Baileys on the re-upload path (ctx.logger.info) - omitting it
+  // crashed expired-media downloads.
+  const mediaLogger = { info:(o,m)=>log(`media: ${m||''}`),
+    warn:(o,m)=>log(`media warn: ${m||''}`),
+    error:(o,m)=>log(`media error: ${m||''}`),
+    debug:()=>{}, trace:()=>{}, fatal:(o,m)=>log(`media fatal: ${m||''}`),
+    child:()=>mediaLogger };
+  const downloadMediaViaSock = async (msg) => {
+    if (!currentSock) throw new Error('WhatsApp not connected');
+    const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+    return downloadMediaMessage(msg, 'stream', {},
+      { reuploadRequest: currentSock.updateMediaMessage,
+        logger: mediaLogger });
+  };
+  const sendViaSock = async (jid, text, opts = {}) => {
     if (!currentSock || !connected) throw new Error('WhatsApp not connected');
+    // First-contact: resolve via onWhatsApp (exists + jid/lid); blind
+    // PN-jid sends get server 400 for LID-addressed numbers.
+    // T4: cached mapping skips the query; T3: 10s lookup timeout and
+    // cancel/TTL re-check before the actual send; T5: unknown != absent.
+    let targetJid = jid;
+    const number = numberOfJid(jid);
+    // U2: first-contact cap applies on cache hits too (no bypass).
+    // lid: sends count too: an unmapped LID we have never stored a
+    // message from is a first contact, not a cap bypass.
+    const firstContact = (jid.endsWith('@s.whatsapp.net') && !knownNumbers.has(number)) ||
+      (jid.endsWith('@lid') && !knownLids.has(number));
+    if (firstContact && !firstContactLimiter.allow()) {
+      const err = new Error(`first-contact rate limit (${FIRST_CONTACT_PER_DAY}/day) reached; not sent`);
+      err.code = 'rate_limited'; throw err;
+    }
+    // U7: mapping cache expires after 30d -> re-query.
+    const cacheFresh = lidMap.checkedAt[number] &&
+      Date.now() - Date.parse(lidMap.checkedAt[number]) < 30*24*60*60*1000;
+    if (jid.endsWith('@s.whatsapp.net') && lidMap.byNumber[number] && cacheFresh) {
+      targetJid = lidMap.byNumber[number]; // T4 cache hit, no query
+      if (firstContact) recordFirstContact();
+    } else if (jid.endsWith('@s.whatsapp.net') && currentSock.onWhatsApp) {
+      let res;
+      try { res = await lookupOnWhatsApp(currentSock, jid); }
+      catch (e) { if (!e.code) e.code='lookup_failed'; throw e; }
+      lidMap.checkedAt[number] = ts(); persistLidMap();
+      const { status, hit } = interpretOnWhatsApp(res);
+      if (status === 'not_on_whatsapp') {
+        const err=new Error(`number ${number} is not on WhatsApp (onWhatsApp: no account)`);
+        err.code='not_on_whatsapp'; throw err;
+      }
+      if (status === 'unknown') {
+        const err=new Error(`onWhatsApp lookup for ${number} returned no result ` +
+          '(throttled/transient, NOT proof of no account); not sent, retry later');
+        err.code='lookup_unknown'; throw err;
+      }
+      targetJid = hit.lid || hit.jid || jid;
+      if (hit.lid && rememberMapping(lidMap, number, hit.lid)) persistLidMap();
+      if (firstContact) recordFirstContact();
+      log(`onWhatsApp ${number} exists, sending to ${targetJid}`);
+    }
+    // T3: a cancel/TTL expiry during lookup must stop the send.
+    if (opts.isCancelled && opts.isCancelled()) {
+      const err = new Error('cancelled/expired during lookup; not sent');
+      err.code = 'cancelled'; throw err;
+    }
     // R7: a hung sendMessage must not wedge drain forever. Timeout
     // does not cancel the underlying send - it may still land, so
     // the error says so and dedup guards an immediate identical retry.
     let timer;
     try {
       const sent = await Promise.race([
-        currentSock.sendMessage(jid, { text }),
+        currentSock.sendMessage(targetJid, { text }),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(
+          timer = setTimeout(() => { const e=new Error(
             `sendMessage timed out after ${SEND_SOCKET_TIMEOUT_MS}ms ` +
-            '(message may still have landed; check before retrying)')),
-            SEND_SOCKET_TIMEOUT_MS);
+            '(message may still have landed; check before retrying)');
+            e.uncertain = true; reject(e); }, SEND_SOCKET_TIMEOUT_MS);
         }),
       ]);
+      if (jid.endsWith('@s.whatsapp.net')) knownNumbers.add(number); // U7 after success
+      if (jid.endsWith('@lid')) { knownLids.add(number);
+        if (firstContact) recordFirstContact(); }
       return sent.key.id;
+    } catch (e) {
+      if (/bad-request/i.test(e.message||'')) {
+        const err = new Error(`WhatsApp server rejected send (400 bad-request) to ${targetJid}: ` +
+          'number may not accept first contact from this account, or addressing (LID) mismatch');
+        err.code = 'bad_request'; throw err;
+      }
+      throw e;
     } finally { clearTimeout(timer); }
   };
   // R5: a successful manual send advances the pending stage ONLY
@@ -1677,7 +2501,14 @@ async function cmdWatch() {
     reloadState(state);
     const pending = (state.pendingStages || {})[rule.name];
     if (!shouldAdvanceOnSent(pending, rec)) {
-      if (pending) {
+      if (rec.advanceMsgId) { // T2: mismatch is loud, never silent
+        log(`rule ${rule.name}: --advance ${rec.advanceMsgId} did NOT advance ` +
+            `(pending=${pending ? pending.msgId : 'none'})`);
+        notify({ type:'advance_mismatch', number: rec.number, rule: rule.name,
+                 msgId: rec.advanceMsgId,
+                 text:`规则 ${rule.name} 推进未生效：--advance ${rec.advanceMsgId} 与当前 pending ` +
+                      `${pending ? pending.msgId : '(无)'} 不一致，阶段未推进` });
+      } else if (pending) {
         log(`rule ${rule.name}: send succeeded but stage NOT advanced ` +
             '(not --advance and text != suggestedReply; use wa rules confirm)');
       }
@@ -1707,6 +2538,64 @@ async function cmdWatch() {
     } finally { draining = false; }
   };
   setInterval(drain, 1000);
+  let checking = false; // T6: no re-entry while a query is outstanding
+  const checkAttempts = new Map(); const abandonedChecks = new Set(); // U5
+  const drainChecks = async () => {
+    if (!currentSock || !connected || checking) return;
+    checking = true;
+    try {
+      const done = new Set(readJsonl(CHECK_RESULTS).map((r)=>r.id));
+      for (const rec of readJsonl(CHECK_QUEUE)) {
+        if (done.has(rec.id) || abandonedChecks.has(rec.id)) continue; // U5 truly give up
+        const queuedAt = Date.parse(rec.at) || Date.now();
+        let out;
+        if (Date.now() - queuedAt > CHECK_TTL_MS) { // T6 TTL
+          out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                  error:'check expired in queue (TTL), not queried' };
+        } else if (lidMap.byNumber[rec.number] && lidMap.checkedAt[rec.number] && Date.now()-Date.parse(lidMap.checkedAt[rec.number])<30*24*60*60*1000) { // T4 cache, U7 30d expiry
+          out = { id:rec.id, at:ts(), number:rec.number, exists:true,
+                  jid:jidOf(rec.number), lid:lidMap.byNumber[rec.number],
+                  cached:true };
+        } else if (!checkLimiter.allow()) { // T4 rate cap
+          out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                  error:`wa check rate limit (${CHECK_PER_HOUR}/hour) reached; retry later` };
+        } else {
+          checkLimiter.record();
+          try {
+            const res = await lookupOnWhatsApp(currentSock, jidOf(rec.number));
+            lidMap.checkedAt[rec.number] = ts(); persistLidMap();
+            const { status, hit } = interpretOnWhatsApp(res); // T5
+            if (status === 'exists') {
+              if (hit.lid && rememberMapping(lidMap, rec.number, hit.lid)) persistLidMap();
+              out = { id:rec.id, at:ts(), number:rec.number, exists:true,
+                      jid:hit.jid||jidOf(rec.number), lid:hit.lid||null };
+            } else if (status === 'not_on_whatsapp') {
+              out = { id:rec.id, at:ts(), number:rec.number, exists:false,
+                      jid:jidOf(rec.number), lid:null };
+            } else {
+              out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                      error:'lookup returned no result (throttled/transient); retry later' };
+            }
+          } catch (e) {
+            out = { id:rec.id, at:ts(), number:rec.number, exists:null, error:e.message };
+          }
+        }
+        try { appendJsonl(CHECK_RESULTS, out); checkAttempts.delete(rec.id); }
+        catch(e){ // T6: bounded retry, then give up loudly
+          const n = (checkAttempts.get(rec.id)||0) + 1;
+          checkAttempts.set(rec.id, n);
+          log(`check result write failed (${n}/5): ${e.message}`);
+          if (n >= 5) { checkAttempts.delete(rec.id); abandonedChecks.add(rec.id);
+            notify({ type:'daemon_error',
+                     text:`wa check 结果写失败 5 次已放弃（id=${rec.id}）：${e.message}` }); }
+          break;
+        }
+      }
+      // T6: prune queue/results older than a day
+      try { compactCheckFiles({}); } catch(e){ log(`check compaction failed: ${e.message}`); }
+    } finally { checking = false; }
+  };
+  setInterval(()=>{ drainChecks().catch((e)=>log(`check drain error: ${e.message}`)); }, 1000);
 
   await connect({
     onSock: (sock, isConnected) => {
@@ -1733,6 +2622,7 @@ async function cmdWatch() {
             store: storeMessage, notify, log,
             saveState: () => saveState(state),
             send: sendViaSock, retryQueue: incomingRetryQueue,
+            lidMap, saveLidMap: persistLidMap, downloadMedia: downloadMediaViaSock,
           });
         } catch (e) {
           log(`message handling error: ${e.stack || e.message}`);
@@ -2098,8 +2988,9 @@ async function cmdDryRun() {
         classifyDisconnect(401).action === 'stop' &&
         classifyDisconnect(500, 1).action === 'retry');
   check('R1 five consecutive 500s stop, advice is human check not delete auth',
-        classifyDisconnect(500, 5).action === 'stop' &&
-        /Do NOT delete data\/auth/.test(classifyDisconnect(500, 5).reason) &&
+        classifyDisconnect(500, 5, 13*60*1000).action === 'stop' &&
+        classifyDisconnect(500, 5, 30000).action === 'retry' &&
+        /Do NOT delete data\/auth/.test(classifyDisconnect(500, 5, 13*60*1000).reason) &&
         classifyDisconnect(500, 4).action === 'retry');
   check('R1 only 401 advises delete auth + re-scan',
         /delete data\/auth/.test(classifyDisconnect(401).reason) &&
@@ -2109,7 +3000,7 @@ async function cmdDryRun() {
         classifyDisconnect(440).exitCode === 10 &&
         classifyDisconnect(403).exitCode === 10 &&
         classifyDisconnect(401).exitCode === 11 &&
-        classifyDisconnect(500, 5).exitCode === 12);
+        classifyDisconnect(500, 5, 13*60*1000).exitCode === 12);
   check('R1/R8 streak counters',
         next500Streak(2, 500) === 3 && next500Streak(2, 428) === 0 &&
         next515Streak(2, 515) === 3 && next515Streak(2, 500) === 0);
@@ -2169,8 +3060,10 @@ async function cmdDryRun() {
         !shouldAdvanceOnSent(pend1, { text: 'Please wait' }));
   check('R5 exact suggestedReply send advances',
         shouldAdvanceOnSent(pend1, { text: pend1.suggestedReply }));
-  check('R5 --advance send advances',
-        shouldAdvanceOnSent(pend1, { text: 'anything', advance: true }));
+  check('T2 --advance <msgId> matching pending advances',
+        shouldAdvanceOnSent(pend1, { text: 'anything', advanceMsgId: pend1.msgId }));
+  check('T2 unbound legacy --advance never advances',
+        !shouldAdvanceOnSent(pend1, { text: 'anything', advance: true }));
   await handleIncoming(mkMsg('r5b', 'Hello my friend'), depsR5); // default, next=stage
   check('R5 newer default message clears stale pending',
         !stateR5.pendingStages[rule.name]);
@@ -2239,6 +3132,35 @@ async function cmdDryRun() {
         rSF === 'store-failed' && retryQ.length === 1 &&
         !stateSF.seenIds.includes('sf1'));
 
+  // S1/S2/S3 checks
+  check('S2 advance bound to msgId',
+        shouldAdvanceOnSent({msgId:'a',suggestedReply:'x'},{advance:true,advanceMsgId:'b',text:'y'})===false &&
+        shouldAdvanceOnSent({msgId:'a',suggestedReply:'x'},{advance:true,advanceMsgId:'a',text:'y'})===true);
+  check('S3 500 stop needs duration', classifyDisconnect(500,9,60000).action==='retry' &&
+        classifyDisconnect(500,5,13*60*1000).action==='stop');
+  const tmpS = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrunS-'));
+  try {
+    const qS=path.join(tmpS,'send-queue.jsonl'), rS=path.join(tmpS,'send-results.jsonl'), cS=path.join(tmpS,'send-cancels.jsonl');
+    let calls=0;
+    const sendUncertain=async()=>{calls++; const e=new Error('timed out'); e.uncertain=true; throw e;};
+    enqueueSend('201234567890','hello',qS);
+    await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    enqueueSend('201234567890','hello',qS);
+    const d2=await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    check('S1 uncertain receipt dedups retry', calls===1 && d2.deduped===1);
+    enqueueSend('201234567890','hello',qS,Date.now(),{force:true});
+    await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    check('S1 --force bypasses dedup', calls===2);
+    // compact race: append during compact lock held externally must wait then land
+    const oldRec=enqueueSend('201234567890','old',qS,Date.now()-48*3600*1000);
+    fs.appendFileSync(rS, JSON.stringify({id:oldRec.id,at:new Date(Date.now()-48*3600*1000).toISOString(),ok:true})+'\n');
+    const comp=compactSendFiles({queueFile:qS,resultsFile:rS,cancelsFile:cS});
+    enqueueSend('201234567890','after-compact',qS);
+    check('compact drops old, later append lands', comp.dropped>=1 &&
+          readJsonl(qS).some((r)=>r.text==='after-compact') &&
+          !readJsonl(qS).some((r)=>r.id===oldRec.id));
+  } finally { fs.rmSync(tmpS,{recursive:true,force:true}); }
+
   // R4: reconcile goes through rules + pendingNotifyIds seen exception
   const recEntries = [];
   const stateRec = { seenIds: ['x1'], ruleStages: {}, pendingStages: {},
@@ -2275,6 +3197,366 @@ async function cmdDryRun() {
   check('R8 decide survives wrong field types, no auto-reply',
         typeD.reply === null && typeD.errors.length >= 1);
 
+  
+  console.log('\n-- T1-T7: LID inbound, bound advance, lookup, rate, parse --');
+  { // T1 senderPn resolution + cache learning + rule match by phone
+    const map = { byNumber:{}, byLid:{}, checkedAt:{} };
+    const lidMsg = { key:{ id:'t1a', remoteJid:'999888777@lid', fromMe:false,
+                           senderPn:'201234567890@s.whatsapp.net' },
+                     message:{ conversation: cases[0][1] } };
+    const r1 = resolveIncoming(lidMsg, map);
+    check('T1 @lid + senderPn resolves to phone', r1.number==='201234567890' && r1.lid==='999888777');
+    check('T1 mapping learned both ways',
+          map.byNumber['201234567890']==='999888777@lid' && map.byLid['999888777']==='201234567890');
+    const r2 = resolveIncoming({ key:{ id:'t1b', remoteJid:'999888777@lid' } }, map);
+    check('T1 cached LID resolves without senderPn', r2.number==='201234567890');
+    const r3 = resolveIncoming({ key:{ id:'t1c', remoteJid:'111222333@lid' } }, map);
+    check('U3 unknown LID unresolved, lid: tagged', r3.unresolved && r3.number==='lid:111222333');
+    const stT = { seenIds:[], ruleStages:{}, pendingStages:{}, history:[] };
+    let entryT=null, storedT=null;
+    await handleIncoming(lidMsg, { ...deps1, state:stT, storedIds:new Set(),
+      lidMap:map, saveLidMap:()=>{}, store:(r)=>{storedT=r;},
+      notify:(e)=>{entryT=e; return true;} });
+    check('T1 rule matches resolved phone, store+notify carry phone+lid',
+          entryT && entryT.rule===rule.name && entryT.number==='201234567890' &&
+          entryT.lid==='999888777' && storedT.number==='201234567890');
+  }
+  check('U1 empty array = unregistered, undefined = unknown',
+        interpretOnWhatsApp([]).status==='not_on_whatsapp' &&
+        interpretOnWhatsApp(undefined).status==='unknown');
+  { const m2={byNumber:{},byLid:{},checkedAt:{}};
+    const rf=resolveIncoming({key:{id:'u4',remoteJid:'555@lid',fromMe:true,senderPn:'201111111111@s.whatsapp.net'}},m2);
+    check('U4 fromMe does not learn mapping', !rf.learned && !m2.byLid['555']);
+    check('U3 lid: send target', validateSendNumber('lid:111222333')==='lid:111222333' && jidOf('lid:111222333')==='111222333@lid'); }
+  check('T5 definite exists=false is not_on_whatsapp',
+        interpretOnWhatsApp([{exists:false,jid:'x'}]).status==='not_on_whatsapp');
+  check('T5 exists hit wins',
+        interpretOnWhatsApp([{exists:true,lid:'1@lid'}]).status==='exists');
+  { let threw=null;
+    try { await lookupOnWhatsApp({ onWhatsApp:()=>new Promise(()=>{}) }, 'x', 30); }
+    catch(e){ threw=e; }
+    check('T3 lookup timeout bounded, code lookup_timeout',
+          !!threw && threw.code==='lookup_timeout' && !threw.uncertain);
+  }
+  { const lim = createRateLimiter(2, 1000);
+    lim.record(0); lim.record(100);
+    check('T4 rate limiter caps then recovers',
+          !lim.allow(200) && lim.allow(1200));
+  }
+  { const a = parseSendArgs(['send','--advance','m123','201234567890','hi there']);
+    check('T2 parse --advance <msgId>', a.advanceMsgId==='m123' && a.text==='hi there');
+    let e1=null; try{ parseSendArgs(['send','--advance','201234567890','hi']); }catch(e){e1=e;}
+    // note: 201234567890 is consumed as msgId, then no text -> cmdSend usage;
+    // explicit missing-id form must throw:
+    let e2=null; try{ parseSendArgs(['send','--advance']); }catch(e){e2=e;}
+    check('T2 --advance without msgId throws', !!e2);
+    let e3=null; try{ parseSendArgs(['send','201234567890','hello','--advance']); }catch(e){e3=e;}
+    check('T7 trailing --advance in body throws', !!e3);
+    const lit = parseSendArgs(['send','201234567890','--','hello','--advance']);
+    check('T7 -- sends trailing flag literally', lit.text==='hello --advance');
+  }
+  { const tmpT = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunT-'));
+    try {
+      const q=path.join(tmpT,'cq.jsonl'), r=path.join(tmpT,'cr.jsonl');
+      fs.writeFileSync(q, JSON.stringify({id:'old',at:new Date(Date.now()-9e7).toISOString()})+'\n'+
+                          JSON.stringify({id:'new',at:ts()})+'\n');
+      const c = compactCheckFiles({queueFile:q, resultsFile:r});
+      check('T6 check files compacted', c.dropped===1 &&
+            fs.readFileSync(q,'utf8').includes('new'));
+    } finally { fs.rmSync(tmpT,{recursive:true,force:true}); }
+  }
+
+
+  console.log('\n-- media download --');
+  { const img = { key:{id:'IMG1',remoteJid:'201234567890@s.whatsapp.net'},
+      message:{ imageMessage:{ mimetype:'image/jpeg', fileLength:12345, caption:'car' } } };
+    const info = mediaInfoOf(img);
+    check('media image detected', info && info.type==='image' && info.size===12345);
+    check('media caption is text', textOf(img)==='car');
+    const wrapped = { message:{ ephemeralMessage:{ message:{
+      videoMessage:{ mimetype:'video/mp4; codecs=x', fileLength:{low:99,high:0} } } } } };
+    const wi = mediaInfoOf(wrapped);
+    check('media ephemeral video unwrapped', wi && wi.type==='video' && wi.mimetype==='video/mp4' && wi.size===99);
+    check('media text message is null', mediaInfoOf(mkMsg('t1','hi'))===null);
+    check('media filename sanitized', mediaFileName('../../etc/passwd','image/jpeg')==='etc_passwd.jpg');
+    check('media unknown mimetype bin', mediaExtFor('application/x-evil')==='bin');
+    const tmpM = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunM-'));
+    try {
+      const ok = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, download: async()=>Buffer.from('fakejpeg') });
+      check('media downloaded to msgId file', !!ok.path && ok.path.endsWith('IMG1.jpg') &&
+            fs.readFileSync(ok.path,'utf8')==='fakejpeg' && ok.size===8);
+      check('media file 0600', (fs.statSync(ok.path).mode & 0o777)===0o600);
+      const big = await downloadInboundMedia(img, {...info,size:21*1024*1024},
+        { mediaDir:tmpM, download: async()=>{ throw new Error('must not download'); } });
+      check('media oversize pre-check skipped', !!big.error && /too large/.test(big.error));
+      const bigBuf = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, maxBytes:4, download: async()=>Buffer.from('12345') });
+      check('media oversize buffer discarded', !!bigBuf.error && /too large/.test(bigBuf.error));
+      const fail = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, download: async()=>{ throw new Error('gone'); } });
+      check('media failure recorded not thrown', !!fail.error && /gone/.test(fail.error));
+      // end-to-end handleIncoming carries media path in store+notify
+      const storedM=[], notifiedM=[], tasksM=[];
+      const stM={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      const rM = await handleIncoming(img, { rules:[], state:stM, storedIds:new Set(),
+        store:(r)=>storedM.push(r), notify:(e)=>{notifiedM.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
+        mediaDir:tmpM, mediaTasks:tasksM, downloadMedia: async()=>Buffer.from('fakejpeg') });
+      await Promise.all(tasksM); // W2: download is background now
+      check('media pending first, then media_ready with path', rM==='notified' &&
+            storedM[0].media.status==='pending' && !storedM[0].media.path &&
+            notifiedM[0].media.status==='pending' &&
+            notifiedM[0].text==='car' &&
+            notifiedM[1].type==='media_ready' &&
+            notifiedM[1].media.path.endsWith('IMG1.jpg') &&
+            storedM[1].mediaUpdateFor==='IMG1' &&
+            storedM[1].media.path===notifiedM[1].media.path);
+      const img2 = { key:{id:'IMG2',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ imageMessage:{ mimetype:'image/png' } } };
+      const stored2=[], notified2=[], tasks2=[];
+      const st2={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      const r2 = await handleIncoming(img2, { rules:[], state:st2, storedIds:new Set(),
+        store:(r)=>stored2.push(r), notify:(e)=>{notified2.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
+        mediaDir:tmpM, mediaTasks:tasks2, downloadMedia: async()=>{ throw new Error('expired'); } });
+      await Promise.all(tasks2);
+      check('media download failure does not block message', r2==='notified' &&
+            stored2[0].media.status==='pending' &&
+            notified2[0].text==='(image)' &&
+            notified2[1].type==='media_failed' &&
+            /expired/.test(notified2[1].mediaError));
+      // streaming cap: oversize stream destroyed, tmp removed
+      const { Readable } = require('stream');
+      let destroyed=false;
+      const bigStream = new Readable({ read(){ this.push(Buffer.alloc(10)); } });
+      bigStream.on('close',()=>{destroyed=true;});
+      const bs = await downloadInboundMedia(img, {...info,size:null},
+        { mediaDir:tmpM, maxBytes:25, download: async()=>bigStream });
+      await new Promise((r)=>setTimeout(r,20));
+      check('media stream oversize destroyed+discarded', !!bs.error &&
+            /too large/.test(bs.error) && (destroyed || bigStream.destroyed) &&
+            !fs.readdirSync(tmpM).some((f)=>f.includes('.tmp-')));
+      const okStream = await downloadInboundMedia(img, info,
+        { mediaDir:tmpM, download: async()=>Readable.from([Buffer.from('ab'),Buffer.from('cd')]) });
+      check('media stream downloaded', okStream.size===4 &&
+            fs.readFileSync(okStream.path,'utf8')==='abcd');
+      // stranger total quota + retention prune
+      const quota = await downloadInboundMedia(img, {...info,size:100},
+        { mediaDir:tmpM, totalMaxBytes:10, download: async()=>Buffer.from('x') });
+      check('media stranger quota blocks', !!quota.error && /quota/.test(quota.error));
+      const oldF = path.join(tmpM,'old.jpg');
+      fs.writeFileSync(oldF,'old'); const past=new Date(Date.now()-40*864e5);
+      fs.utimesSync(oldF,past,past);
+      pruneMediaDir(tmpM, 30*864e5);
+      check('media retention prunes old files', !fs.existsSync(oldF));
+      // viewOnce: recorded, not downloaded by default
+      const vo = { key:{id:'VO1',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ viewOnceMessage:{ message:{
+          imageMessage:{ mimetype:'image/jpeg' } } } } };
+      check('media viewOnce detected', mediaInfoOf(vo).viewOnce===true);
+      const storedV=[], notifiedV=[];
+      const stV={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      await handleIncoming(vo, { rules:[], state:stV, storedIds:new Set(),
+        store:(r)=>storedV.push(r), notify:(e)=>{notifiedV.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{},
+        lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+        downloadMedia: async()=>{ throw new Error('must not download viewOnce'); } });
+      check('media viewOnce not downloaded by default',
+            /viewOnce/.test(storedV[0].mediaError) && notifiedV.length===1);
+      // W3: nested viewOnce (ephemeral > viewOnce) + part-level flag
+      const voNested = { key:{id:'VO2',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ ephemeralMessage:{ message:{ viewOnceMessage:{ message:{
+          imageMessage:{ mimetype:'image/jpeg' } } } } } } };
+      check('W3 nested viewOnce detected', mediaInfoOf(voNested).viewOnce===true);
+      const voFlag = { key:{id:'VO3',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ imageMessage:{ mimetype:'image/jpeg', viewOnce:true } } };
+      check('W3 part viewOnce flag detected', mediaInfoOf(voFlag).viewOnce===true);
+      const storedVN=[], notifiedVN=[];
+      const stVN={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      await handleIncoming(voNested, { rules:[], state:stVN, storedIds:new Set(),
+        store:(r)=>storedVN.push(r), notify:(e)=>{notifiedVN.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{},
+        lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+        downloadMedia: async()=>{ throw new Error('must not download nested viewOnce'); } });
+      check('W3 nested viewOnce stored+notified as viewOnce, not downloaded',
+            storedVN[0].media.viewOnce===true &&
+            notifiedVN[0].media.viewOnce===true &&
+            /viewOnce/.test(storedVN[0].mediaError) && notifiedVN.length===1);
+      // W1: reconcile must skip media_update rows (no dup notify,
+      // no pending clear from their empty text)
+      { const notifiedW=[]; const stW={seenIds:['IMG1'],pendingNotifyIds:[],
+          ruleStages:{},pendingStages:{[rule.name]:{stage:'confirm',
+            proposedNextStage:'bargain',msgId:'keepme',at:ts(),suggestedReply:'x'}},
+          history:[]};
+        const resentW = reconcileNotifications({
+          stored:[{id:'IMG1',number:rule.number,text:'car',at:ts(),
+                   media:{type:'image',status:'pending'}},
+                  {id:'IMG1:media',mediaUpdateFor:'IMG1',number:rule.number,
+                   text:'',at:ts(),media:{type:'image',status:'ready',path:'/x/IMG1.jpg'}}],
+          seenIds:['IMG1'],
+          notifications:[{msgId:'IMG1',type:'rule_message'}],
+          notifyFn:(e)=>{notifiedW.push(e);return true;},
+          rules:example.rules, state:stW, saveStateFn:()=>{} });
+        check('W1 reconcile skips :media rows, pending untouched',
+              resentW===0 && notifiedW.length===0 &&
+              !!stW.pendingStages[rule.name]); }
+      // W2: hard timeout - downloader never resolves
+      const hangDl = await downloadInboundMedia(img, {...info,size:null},
+        { mediaDir:tmpM, timeoutMs:50, download: ()=>new Promise(()=>{}) });
+      check('W2 hung downloader times out', !!hangDl.error &&
+            /timed out/.test(hangDl.error));
+      // W2: hard timeout - stream stalls after one chunk
+      let stallDestroyed=false;
+      const stall = new Readable({ read(){ if(!this._sent){this._sent=true;
+        this.push(Buffer.from('ab')); } } });
+      stall.on('close',()=>{stallDestroyed=true;});
+      const stallRes = await downloadInboundMedia(img, {...info,size:null},
+        { mediaDir:tmpM, timeoutMs:60, download: async()=>stall });
+      await new Promise((r)=>setTimeout(r,20));
+      check('W2 stalled stream times out+destroyed, tmp gone',
+            !!stallRes.error && /timed out/.test(stallRes.error) &&
+            (stallDestroyed || stall.destroyed) &&
+            !fs.readdirSync(tmpM).some((f)=>f.includes('.tmp-')));
+      // W2: handleIncoming does not block on a slow download;
+      // the next message in the batch is processed first
+      { const order=[]; const tasksW=[];
+        const stW2={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+        const slowImg = { key:{id:'SLOW1',remoteJid:'201234567890@s.whatsapp.net'},
+          message:{ imageMessage:{ mimetype:'image/jpeg', caption:'slow' } } };
+        const depsW = { rules:[], state:stW2, storedIds:new Set(),
+          store:()=>{}, notify:(e)=>{order.push(e.type+':'+e.msgId);return true;},
+          saveState:()=>{}, send:async()=>'x', log:()=>{},
+          lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+          mediaTasks:tasksW, mediaTimeoutMs:80,
+          downloadMedia: ()=>new Promise(()=>{}) };
+        const rSlow = await handleIncoming(slowImg, depsW);
+        const rNext = await handleIncoming(
+          { key:{id:'NEXT1',remoteJid:'201234567890@s.whatsapp.net'},
+            message:{ conversation:'next please' } }, depsW);
+        check('W2 slow media does not block next message',
+              rSlow==='notified' && rNext==='notified' &&
+              order.join(',')==='message:SLOW1,message:NEXT1');
+        await Promise.all(tasksW);
+        check('W2 background download later reports media_failed',
+              order[2]==='media_failed:SLOW1'); }
+      // quota: concurrent downloads reserve declared size
+      { const tmpQ = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunQ-'));
+        try {
+          let releaseFirst; const gate=new Promise((r)=>{releaseFirst=r;});
+          const first = downloadInboundMedia({key:{id:'Q1'}}, {...info,size:60},
+            { mediaDir:tmpQ, totalMaxBytes:100,
+              download: async()=>{ await gate; return Buffer.from('x'.repeat(60)); } });
+          await new Promise((r)=>setTimeout(r,20));
+          const second = await downloadInboundMedia({key:{id:'Q2'}}, {...info,size:60},
+            { mediaDir:tmpQ, totalMaxBytes:100,
+              download: async()=>Buffer.from('y'.repeat(60)) });
+          releaseFirst(); const firstRes = await first;
+          check('quota reservation blocks second concurrent download',
+                !!firstRes.path && !!second.error && /quota/.test(second.error));
+        } finally { fs.rmSync(tmpQ,{recursive:true,force:true}); } }
+      // retention: foreign files untouched + uncounted
+      { const foreign = path.join(tmpM,'family photo.jpg');
+        fs.writeFileSync(foreign,'keep'); const past=new Date(Date.now()-40*864e5);
+        fs.utimesSync(foreign,past,past);
+        const totalBefore = pruneMediaDir(tmpM, 30*864e5);
+        check('retention leaves foreign files, does not count them',
+              fs.existsSync(foreign) && isOwnMediaFileName('IMG1.jpg') &&
+              !isOwnMediaFileName('family photo.jpg') &&
+              isOwnMediaFileName('IMG1.jpg.tmp-123-456')); }
+      // pending recovery: orphaned pending -> media_failed, idempotent
+      { const storedP=[{id:'P1',number:'201234567890',jid:'201234567890@s.whatsapp.net',
+            text:'pic',at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending',viewOnce:true}},
+          {id:'P2',number:'201234567890',text:'fresh',at:ts(),
+            media:{type:'image',status:'pending'}},
+          {id:'P3',number:'201234567890',text:'done',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',status:'pending'}},
+          {id:'P3:media',mediaUpdateFor:'P3',number:'201234567890',text:'',at:ts(),
+            media:{type:'image',status:'ready',path:'/x/P3.jpg'}}];
+        const addedP=[], notifiedP=[];
+        const nP = recoverPendingMedia({ stored:storedP,
+          storeFn:(r)=>addedP.push(r),
+          notifyFn:(e)=>{notifiedP.push(e);return true;}, logFn:()=>{} });
+        check('pending recovery marks orphan failed, skips fresh/done',
+              nP===1 && addedP[0].mediaUpdateFor==='P1' &&
+              addedP[0].media.status==='failed' &&
+              addedP[0].media.viewOnce===true &&
+              notifiedP[0].type==='media_failed' && notifiedP[0].msgId==='P1');
+        const nP2 = recoverPendingMedia({ stored:[...storedP,...addedP],
+          storeFn:(r)=>addedP.push(r),
+          notifyFn:(e)=>{notifiedP.push(e);return true;}, logFn:()=>{} });
+        check('pending recovery idempotent', nP2===0); }
+      // X1: concurrent under-declared downloads cannot overshoot
+      // the stranger quota (declared 1, actual 80, cap 100, x5)
+      { const tmpX = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunX-'));
+        try {
+          const rs = await Promise.all([0,1,2,3,4].map((i) =>
+            downloadInboundMedia({key:{id:'X'+i}}, {...info,size:1},
+              { mediaDir:tmpX, totalMaxBytes:100, maxConcurrent:5,
+                download: async()=>Buffer.from('z'.repeat(80)) })));
+          const onDisk = pruneMediaDir(tmpX, 30*864e5);
+          check('X1 under-declared concurrent downloads respect quota',
+                rs.filter((r)=>r.path).length===1 && onDisk===80 &&
+                rs.filter((r)=>/quota/.test(r.error||'')).length===4);
+        } finally { fs.rmSync(tmpX,{recursive:true,force:true}); } }
+      // X2: background download concurrency cap
+      { let active=0, peak=0;
+        const rs = await Promise.all([0,1,2,3,4,5].map((i) =>
+          downloadInboundMedia({key:{id:'C'+i}}, {...info,size:1},
+            { mediaDir:tmpM, quotaExempt:true, maxConcurrent:2,
+              download: async()=>{ active++; peak=Math.max(peak,active);
+                await new Promise((r)=>setTimeout(r,30)); active--;
+                return Buffer.from('q'); } })));
+        check('X2 media download concurrency capped',
+              peak===2 && rs.every((r)=>r.path)); }
+      // X3: notify failure still downloads, exactly once across
+      // the reconciliation re-run
+      { const storedX=[], notifiedX=[], tasksX=[]; let dlCalls=0;
+        const stX={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+        const imgX = { key:{id:'IMGX',remoteJid:'201234567890@s.whatsapp.net'},
+          message:{ imageMessage:{ mimetype:'image/jpeg', caption:'x3' } } };
+        const depsX = { rules:[], state:stX, storedIds:new Set(),
+          store:(r)=>storedX.push(r),
+          notify:(e)=>{notifiedX.push(e); return e.type!=='message';},
+          saveState:()=>{}, send:async()=>'x', log:()=>{},
+          lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+          mediaTasks:tasksX, mediaStartedIds:new Set(),
+          downloadMedia: async()=>{ dlCalls++; return Buffer.from('x3jpeg'); } };
+        const rX1 = await handleIncoming(imgX, depsX);
+        const rX2 = await handleIncoming(imgX, depsX); // reconcile re-run
+        await Promise.all(tasksX);
+        check('X3 notify-failed media downloads once',
+              rX1==='notify-failed' && rX2==='notify-failed' &&
+              dlCalls===1 &&
+              notifiedX.some((e)=>e.type==='media_ready') &&
+              storedX.some((r)=>r.mediaUpdateFor==='IMGX' &&
+                                 r.media.status==='ready')); }
+      // X4: recovery notify=false retries later, in-flight skipped
+      { const storedR=[{id:'R1',number:'201234567890',text:'pic',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending'}},
+          {id:'R2',number:'201234567890',text:'pic2',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending'}}];
+        const addedR=[];
+        const nR1 = recoverPendingMedia({ stored:storedR,
+          storeFn:(r)=>addedR.push(r), notifyFn:()=>false, logFn:()=>{},
+          inFlightIds:new Set(['R2']) });
+        check('X4 recovery notify=false writes nothing, in-flight skipped',
+              nR1===0 && addedR.length===0);
+        const notifiedR=[];
+        const nR2 = recoverPendingMedia({ stored:storedR,
+          storeFn:(r)=>addedR.push(r),
+          notifyFn:(e)=>{notifiedR.push(e);return true;}, logFn:()=>{},
+          inFlightIds:new Set(['R2']) });
+        check('X4 recovery retries after notify succeeds',
+              nR2===1 && addedR[0].mediaUpdateFor==='R1' &&
+              notifiedR[0].msgId==='R1'); }
+    } finally { fs.rmSync(tmpM,{recursive:true,force:true}); }
+  }
+
   console.log(failures ? `\nDry-run FAILED: ${failures} check(s)` : '\nDry-run OK: all checks passed. No login, no real message sent.');
   if (failures) process.exit(1);
 }
@@ -2286,26 +3568,27 @@ Usage:
   wa login                     QR login (terminal + data/qr.png), persists session
                                (refused while watch is running)
   wa status [--online]         login state / account / store+rules count / watch pid
-  wa send [--advance] <number> <text>
+  wa send [--advance <msgId>] [--force] [--] <number> <text>
                                queue a message for the watch daemon to send
                                (watch must be running; waits for its receipt;
                                2-min TTL, timeout cancels, duplicates deduped;
-                               --advance advances the rule pending stage on
-                               success - otherwise only sending the exact
-                               suggestedReply does, see wa rules confirm)
+                               --advance <msgId> advances that exact pending
+                               proposal on success - otherwise only sending
+                               the exact suggestedReply does)
   wa send --cancel <queue-id>  cancel a queued send before the daemon sends it
   wa inbox [--limit N]         recent stored messages (default 20)
   wa read <number> [--limit N] stored messages with one number
   wa watch                     daemon: store + notify all, send queued messages,
                                auto-reply only for rules with autoReply:true
   wa rules [list|init]         list rules (+stage/pending) / init from example
-  wa rules confirm <name>      advance a rule to its pending proposed stage
+  wa rules confirm <name> [msgId]  advance pending stage (msgId-bound if given)
+  wa check <number>            onWhatsApp lookup via daemon (exit 0 exists / 1 not / 5 unknown)
   wa rules reset <name> [stage] reset a rule's stage (default: initialStage)
   wa dry-run                   self-test (no login, no real send)
   wa --help                    this help
 
 Data dir: $WA_HOME or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
-  notifications.jsonl, notify-retry.jsonl, notify-seq, send-queue.jsonl,
+  notifications.jsonl, notify-retry.jsonl, notify-seq, media/, send-queue.jsonl,
   send-results.jsonl, send-cancels.jsonl, watch.lock, heartbeat, wa.log)
 Receipt ok:true = handed to the WhatsApp socket, not delivery-confirmed.
 Terminal disconnect exit codes: 10 replaced/forbidden, 11 logged out
@@ -2324,10 +3607,13 @@ async function main() {
     case 'login': return cmdLogin();
     case 'status': return cmdStatus(args.includes('--online'));
     case 'send': {
-      const advance = args.includes('--advance');
-      const rest = args.slice(1).filter((a) => a !== '--advance');
-      return cmdSend(rest[0], rest.slice(1).join(' '), { advance });
+      let parsed;
+      try { parsed = parseSendArgs(args); } // T2/T7
+      catch (e) { console.error(e.message); process.exit(2); }
+      return cmdSend(parsed.number, parsed.text,
+                     { advanceMsgId: parsed.advanceMsgId, force: parsed.force });
     }
+    case 'check': return cmdCheck(args[1]);
     case 'inbox': return cmdInbox(limit);
     case 'read': return cmdRead(args[1], limit);
     case 'watch': return cmdWatch();
@@ -2354,4 +3640,9 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
                    backoffAfterStable,
-                   createConnectionAlerter, validateSendNumber };
+                   createConnectionAlerter, validateSendNumber, withFileLock,
+                   resolveIncoming, rememberMapping, loadLidMap, saveLidMap,
+                   interpretOnWhatsApp, lookupOnWhatsApp, createRateLimiter,
+                   parseSendArgs, compactCheckFiles, isLidJid, mediaInfoOf,
+                   mediaFileName, mediaExtFor, downloadInboundMedia, pruneMediaDir, unwrapMessage,
+                   isOwnMediaFileName, recoverPendingMedia };

@@ -81,7 +81,11 @@
  * 500MB total stranger quota WA_MEDIA_TOTAL_MAX_BYTES, 30d retention
  * WA_MEDIA_RETENTION_DAYS; viewOnce not downloaded unless
  * WA_MEDIA_VIEWONCE=1) and a media_ready/media_failed notification
- * follows with the path.
+ * follows with the path. Downloads run in the background (never block
+ * later messages in the batch) under a hard timeout that also covers
+ * a stalled stream / hung downloader; media_update rows are skipped
+ * by reconciliation; orphaned pending media (daemon died mid-download)
+ * is recovered as media_failed on startup/periodically.
  * / WA_MEDIA_DIR to override; WA_MEDIA_DOWNLOAD=0 disables). Store and
  * notification records carry media:{type,path,mimetype,size} or
  * mediaError; a failed download never blocks the message. Only the
@@ -475,6 +479,10 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn, lidM
   const pendingNotify = new Set(pendingNotifyIds || []);
   const candidates = [];
   for (const m of stored || []) {
+    // W1: media_update rows are bookkeeping for an already-notified
+    // message, not new messages - never re-notify them (their empty
+    // text would also clear a rule's pending proposal via decide()).
+    if (m.mediaUpdateFor || String(m.id || '').endsWith(':media')) continue;
     if (!m.id || m.fromMe || notifiedIds.has(m.id) || skipIds.has(m.id)) continue;
     if (seen.has(m.id) && !pendingNotify.has(m.id)) continue;
     if (m.jid && (m.jid.endsWith('@g.us') || m.jid === 'status@broadcast')) continue;
@@ -965,12 +973,13 @@ const MEDIA_EXT = { 'image/jpeg':'jpg','image/png':'png','image/gif':'gif',
 /** Unwrap ephemeral/viewOnce/documentWithCaption wrappers. */
 function unwrapMessage(m) {
   let cur = m || {};
-  for (let i=0;i<4;i++) {
+  for (let i=0;i<8;i++) {
     const inner = (cur.ephemeralMessage && cur.ephemeralMessage.message) ||
       (cur.viewOnceMessage && cur.viewOnceMessage.message) ||
       (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) ||
       (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) ||
-      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message);
+      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message) ||
+      (cur.deviceSentMessage && cur.deviceSentMessage.message);
     if (!inner) break;
     cur = inner;
   }
@@ -979,8 +988,22 @@ function unwrapMessage(m) {
 /** Media descriptor for a message, or null for plain text. */
 function mediaInfoOf(msg) {
   const raw = (msg && msg.message) || {};
-  const viewOnce = !!(raw.viewOnceMessage || raw.viewOnceMessageV2 ||
-                      raw.viewOnceMessageV2Extension);
+  // W3: viewOnce wrappers can nest inside other wrappers (e.g.
+  // ephemeral > viewOnce > image), so scan every layer, not just the
+  // top; the media part itself can also carry viewOnce:true.
+  let viewOnce = false;
+  for (let cur = raw, i = 0; cur && i < 8; i++) {
+    if (cur.viewOnceMessage || cur.viewOnceMessageV2 ||
+        cur.viewOnceMessageV2Extension) viewOnce = true;
+    const inner = (cur.ephemeralMessage && cur.ephemeralMessage.message) ||
+      (cur.viewOnceMessage && cur.viewOnceMessage.message) ||
+      (cur.viewOnceMessageV2 && cur.viewOnceMessageV2.message) ||
+      (cur.viewOnceMessageV2Extension && cur.viewOnceMessageV2Extension.message) ||
+      (cur.documentWithCaptionMessage && cur.documentWithCaptionMessage.message) ||
+      (cur.deviceSentMessage && cur.deviceSentMessage.message);
+    if (!inner) break;
+    cur = inner;
+  }
   const m = unwrapMessage(raw);
   for (const [key,type] of Object.entries(MEDIA_TYPES)) {
     const part = m[key];
@@ -993,7 +1016,8 @@ function mediaInfoOf(msg) {
     else if (fl && typeof fl.toNumber === 'function') { try{size=fl.toNumber();}catch(e){} }
     else if (fl && typeof fl.low === 'number') size = fl.low + (fl.high||0)*4294967296;
     else if (fl != null && /^\d+$/.test(String(fl))) size = parseInt(String(fl),10);
-    return { type, mimetype: mimetype || null, size, viewOnce,
+    return { type, mimetype: mimetype || null, size,
+             viewOnce: viewOnce || part.viewOnce === true,
              fileName: part.fileName || null,
              caption: part.caption || '' };
   }
@@ -1006,16 +1030,25 @@ function mediaFileName(msgId, mimetype) {
   const safe = String(msgId || 'unknown').replace(/[^A-Za-z0-9_-]/g,'_').replace(/^_+|_+$/g,'').slice(0,128) || 'unknown';
   return `${safe}.${mediaExtFor(mimetype)}`;
 }
+/** Files this tool itself created in the media dir: <safeId>.<ext>
+ * (whitelisted ext) or its .tmp-<pid>-<ts> staging variant. */
+const OWN_MEDIA_RE = new RegExp('^[A-Za-z0-9_-]{1,128}\\.(' +
+  [...new Set([...Object.values(MEDIA_EXT), 'bin'])].join('|') +
+  ')(\\.tmp-\\d+-\\d+)?$');
+function isOwnMediaFileName(name) { return OWN_MEDIA_RE.test(String(name || '')); }
 /**
- * Prune media dir: delete files older than retention, return total
- * bytes remaining. Stranger-media quota + retention (Claude U-round
- * follow-up): inbound media must not fill the disk unbounded.
+ * Prune media dir: delete OWN files older than retention, return
+ * total own bytes remaining. Foreign files (WA_MEDIA_DIR may point
+ * at a shared dir) are never deleted and never counted toward the
+ * stranger quota. Stranger-media quota + retention: inbound media
+ * must not fill the disk unbounded.
  */
 function pruneMediaDir(dir, retentionMs = MEDIA_RETENTION_MS, now = Date.now()) {
   let total = 0;
   let names = [];
   try { names = fs.readdirSync(dir); } catch (e) { return 0; }
   for (const name of names) {
+    if (!isOwnMediaFileName(name)) continue; // foreign: hands off
     const f = path.join(dir, name);
     try {
       const st = fs.statSync(f);
@@ -1023,22 +1056,41 @@ function pruneMediaDir(dir, retentionMs = MEDIA_RETENTION_MS, now = Date.now()) 
       if (retentionMs > 0 && now - st.mtimeMs > retentionMs) {
         fs.unlinkSync(f); continue;
       }
-      total += st.size;
+      if (!name.includes('.tmp-')) total += st.size; // tmp: reservation covers it
     } catch (e) { /* raced deletion */ }
   }
   return total;
+}
+/**
+ * In-flight stranger-media quota reservations per dir. Downloads run
+ * in the background in parallel (W2), so the on-disk total alone
+ * would let concurrent downloads each pass the quota check and
+ * overshoot together; declared sizes are reserved up front and the
+ * reservation grows with bytes actually written.
+ */
+const mediaQuotaReservations = new Map(); // dir -> Set<{bytes}>
+function reservedMediaBytes(dir, except) {
+  let n = 0;
+  for (const r of mediaQuotaReservations.get(dir) || [])
+    if (r !== except) n += r.bytes;
+  return n;
 }
 /**
  * Stream one inbound media message to MEDIA_DIR via injected
  * deps.download(msg)->Promise<Readable|Buffer> (daemon binds Baileys
  * downloadMediaMessage 'stream'). Chunks are counted as they arrive
  * and written to a tmp file incrementally: exceeding maxBytes or the
- * timeout destroys the stream and deletes the tmp file, so a hostile
- * oversize file never loads fully into memory. Total-dir quota
- * (deps.totalMaxBytes, skipped when deps.quotaExempt for rule/known
- * senders) and retention pruning bound stranger media on disk.
- * Returns {type,path,mimetype,size,fileName?} or {type,error}.
- * Never throws: failure must not block the message.
+ * quota destroys the stream and deletes the tmp file, so a hostile
+ * oversize file never loads fully into memory. The timeout is a
+ * HARD deadline (W2): it races the downloader promise itself and
+ * every stream read, so a downloader that never resolves or a
+ * stream that stalls mid-file times out instead of hanging forever
+ * (checking the clock only when a chunk arrives never fires on a
+ * stalled stream). Total-dir quota (deps.totalMaxBytes, skipped
+ * when deps.quotaExempt for rule/known senders) counts on-disk own
+ * files plus in-flight reservations; retention pruning bounds
+ * stranger media on disk. Returns {type,path,mimetype,size,...} or
+ * {type,error}. Never throws: failure must not block the message.
  */
 async function downloadInboundMedia(msg, info, deps = {}) {
   const dir = deps.mediaDir || MEDIA_DIR;
@@ -1047,25 +1099,54 @@ async function downloadInboundMedia(msg, info, deps = {}) {
                                                : MEDIA_TOTAL_MAX_BYTES;
   const timeoutMs = deps.timeoutMs || MEDIA_DOWNLOAD_TIMEOUT_MS;
   const base = { type: info.type, mimetype: info.mimetype };
+  if (info.viewOnce) base.viewOnce = true; // W3
   if (info.fileName) base.fileName = info.fileName;
   if (info.size != null && info.size > maxBytes)
     return { ...base, error:`media too large (${info.size} bytes > ${maxBytes} cap), not downloaded` };
   if (!deps.download) return { ...base, error:'no media downloader bound (daemon offline?)' };
   let tmp = null;
+  let reservation = null;
+  let activeSrc = null;
+  let timedOut = false;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (activeSrc && typeof activeSrc.destroy === 'function') {
+        try { activeSrc.destroy(); } catch (e) {}
+      }
+      reject(new Error(`media download timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  // The race loser must not surface as an unhandled rejection.
+  timeoutPromise.catch(() => {});
   try {
     fs.mkdirSync(dir, { recursive:true, mode:0o700 });
     try { fs.chmodSync(dir, 0o700); } catch(e){}
     const used = pruneMediaDir(dir, deps.retentionMs != null
       ? deps.retentionMs : MEDIA_RETENTION_MS, deps.now || Date.now());
-    if (!deps.quotaExempt && totalMax > 0 &&
-        used + (info.size || 0) > totalMax)
-      return { ...base, error:`media quota exceeded (${used} bytes stored, ` +
-        `${totalMax} total cap), not downloaded` };
+    if (!deps.quotaExempt && totalMax > 0) {
+      reservation = { bytes: Math.min(info.size || 0, maxBytes) };
+      if (used + reservedMediaBytes(dir, null) + reservation.bytes > totalMax)
+        return { ...base, error:`media quota exceeded (${used} bytes stored, ` +
+          `${totalMax} total cap), not downloaded` };
+      if (!mediaQuotaReservations.has(dir))
+        mediaQuotaReservations.set(dir, new Set());
+      mediaQuotaReservations.get(dir).add(reservation);
+    }
     const file = path.join(dir, mediaFileName(msg.key && msg.key.id, info.mimetype));
     if (!path.resolve(file).startsWith(path.resolve(dir) + path.sep))
       return { ...base, error:'media path escaped media dir, refused' };
     tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-    const src = await deps.download(msg);
+    const downloadPromise = Promise.resolve().then(() => deps.download(msg));
+    // If the deadline wins, destroy the stream when it finally shows.
+    downloadPromise.then((src) => {
+      if (timedOut && src && typeof src.destroy === 'function') {
+        try { src.destroy(); } catch (e) {}
+      }
+    }, () => {});
+    const src = await Promise.race([downloadPromise, timeoutPromise]);
+    activeSrc = src;
     const fd = fs.openSync(tmp, 'w', 0o600);
     let written = 0;
     try {
@@ -1073,21 +1154,24 @@ async function downloadInboundMedia(msg, info, deps = {}) {
       if (!chunks || (typeof chunks[Symbol.asyncIterator] !== 'function' &&
                       !Array.isArray(chunks)))
         throw new Error('media download returned no stream');
-      const deadline = Date.now() + timeoutMs;
-      for await (const chunk of chunks) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const it = Array.isArray(chunks)
+        ? chunks[Symbol.iterator]() : chunks[Symbol.asyncIterator]();
+      for (;;) {
+        const step = await Promise.race([
+          Promise.resolve().then(() => it.next()), timeoutPromise]);
+        if (step.done) break;
+        const buf = Buffer.isBuffer(step.value) ? step.value
+                                                : Buffer.from(step.value);
         written += buf.length;
+        if (reservation) reservation.bytes = Math.max(reservation.bytes, written);
         if (written > maxBytes) {
           if (src && typeof src.destroy === 'function') src.destroy();
           throw new Error(`media too large (>${maxBytes} cap while streaming), discarded`);
         }
-        if (!deps.quotaExempt && totalMax > 0 && used + written > totalMax) {
+        if (!deps.quotaExempt && totalMax > 0 &&
+            used + reservedMediaBytes(dir, reservation) + written > totalMax) {
           if (src && typeof src.destroy === 'function') src.destroy();
           throw new Error(`media quota exceeded (${totalMax} total cap), discarded`);
-        }
-        if (Date.now() > deadline) {
-          if (src && typeof src.destroy === 'function') src.destroy();
-          throw new Error(`media download timed out after ${timeoutMs}ms`);
         }
         fs.writeSync(fd, buf);
       }
@@ -1101,7 +1185,65 @@ async function downloadInboundMedia(msg, info, deps = {}) {
     const msgText = /too large|quota|timed out|no data|no stream/.test(e.message)
       ? e.message : `media download failed: ${e.message}`;
     return { ...base, error: msgText };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (reservation && mediaQuotaReservations.has(dir)) {
+      mediaQuotaReservations.get(dir).delete(reservation);
+      if (!mediaQuotaReservations.get(dir).size)
+        mediaQuotaReservations.delete(dir);
+    }
   }
+}
+/**
+ * Pending-media recovery: a message stored media:pending whose
+ * download never landed a media_update row (daemon died / was
+ * killed mid-download) would stay pending forever - the raw media
+ * key is not stored, so it cannot resume. Mark it media_failed
+ * (store update row + notification) so the agent/user knows to ask
+ * for a resend instead of waiting. Only rows older than staleMs are
+ * touched (periodic runs must not race an in-flight download, which
+ * the hard timeout bounds); startup passes staleMs=0 because no
+ * download from a previous process can still be running.
+ * Idempotent: rows with an update row are skipped.
+ */
+function recoverPendingMedia({ stored, storeFn, notifyFn,
+                               now = Date.now(),
+                               staleMs = MEDIA_DOWNLOAD_TIMEOUT_MS + 30000,
+                               logFn = log }) {
+  const updated = new Set((stored || [])
+    .filter((m) => m.mediaUpdateFor).map((m) => m.mediaUpdateFor));
+  let recovered = 0;
+  for (const m of stored || []) {
+    if (!m.id || m.fromMe || m.mediaUpdateFor) continue;
+    if (!m.media || m.media.status !== 'pending') continue;
+    if (updated.has(m.id)) continue;
+    const atMs = Date.parse(m.at || '');
+    if (!atMs || now - atMs < staleMs) continue;
+    const mediaError = 'media download interrupted (daemon restart or ' +
+      'timeout); raw media key not stored, cannot resume - ask sender to resend';
+    const media = { type: m.media.type, mimetype: m.media.mimetype || null,
+                    status: 'failed',
+                    ...(m.media.viewOnce ? { viewOnce: true } : {}),
+                    ...(m.media.fileName ? { fileName: m.media.fileName } : {}) };
+    try {
+      storeFn({ id: `${m.id}:media`, mediaUpdateFor: m.id, jid: m.jid,
+                number: m.number, ...(m.lid ? { lid: m.lid } : {}),
+                fromMe: false, at: ts(), text: '', media, mediaError,
+                recovered: true });
+    } catch (e) {
+      logFn(`pending media recovery store failed for ${m.id}: ${e.message}`);
+      continue;
+    }
+    try {
+      notifyFn({ type: 'media_failed', msgId: m.id, number: m.number,
+                 ...(m.lid ? { lid: m.lid } : {}), media, mediaError,
+                 text: m.text || `(${m.media.type})`, rule: null,
+                 recovered: true,
+                 note: '媒体下载中断已恢复标记失败，见 mediaError' });
+    } catch (e) { logFn(`pending media recovery notify failed for ${m.id}: ${e.message}`); }
+    recovered++;
+  }
+  return recovered;
 }
 
 // ---------- incoming message handling (at-least-once, P0-3) ----------
@@ -1158,13 +1300,15 @@ async function handleIncoming(msg, deps) {
     const media = await downloadInboundMedia(msg, mediaInfo,
       { download: deps.downloadMedia, mediaDir: deps.mediaDir,
         maxBytes: deps.mediaMaxBytes, totalMaxBytes: deps.mediaTotalMaxBytes,
-        retentionMs: deps.mediaRetentionMs,
+        retentionMs: deps.mediaRetentionMs, timeoutMs: deps.mediaTimeoutMs,
         quotaExempt: !!rule0 }); // known/rule senders exempt from stranger quota
     const fields = media.path
       ? { media: { type:media.type, path:media.path, mimetype:media.mimetype,
                    size:media.size, status:'ready',
+                   ...(media.viewOnce?{viewOnce:true}:{}),
                    ...(media.fileName?{fileName:media.fileName}:{}) } }
       : { media: { type:media.type, mimetype:media.mimetype, status:'failed',
+                   ...(media.viewOnce?{viewOnce:true}:{}),
                    ...(media.fileName?{fileName:media.fileName}:{}) },
           mediaError: media.error };
     if (media.error) deps.log(`media ${mediaInfo.type} from ${number}: ${media.error}`);
@@ -1182,6 +1326,20 @@ async function handleIncoming(msg, deps) {
                     note: media.path ? '媒体已下载，路径见 media.path'
                                      : '媒体下载失败，见 mediaError' });
     } catch (e) { deps.log(`media notify failed for ${id}: ${e.message}`); }
+  };
+  // W2: download in the BACKGROUND. Store+notify already happened
+  // (pending), and awaiting the download here would block every
+  // later message in the same upsert batch behind one slow/stalled
+  // file. The promise is tracked in deps.mediaTasks when supplied
+  // (tests / shutdown accounting); failures land as media_failed.
+  const startMedia = () => {
+    if (!mediaDownloadable) return null;
+    const task = finishMedia().catch((e) => {
+      try { deps.log(`media background task failed for ${id}: ${e.message}`); }
+      catch (_) {}
+    });
+    if (Array.isArray(deps.mediaTasks)) deps.mediaTasks.push(task);
+    return task;
   };
   if (!deps.storedIds || !deps.storedIds.has(id)) {
     try {
@@ -1229,7 +1387,7 @@ async function handleIncoming(msg, deps) {
                                : '无规则匹配，仅落盘，转告用户' });
     if (!ok) return 'notify-failed'; // stay unseen; reconcile补发
     markSeen(ok);
-    await finishMedia();
+    startMedia(); // W2: background, do not block the batch
     return 'notified';
   }
   const stage = deps.state.ruleStages[rule.name] || rule.initialStage || 'confirm';
@@ -1288,7 +1446,7 @@ async function handleIncoming(msg, deps) {
                     suggestedReply: d.reply, error: e.message });
     }
   }
-  await finishMedia();
+  startMedia(); // W2: background, do not block the batch
   return 'notified';
 }
 
@@ -2103,6 +2261,12 @@ async function cmdWatch() {
     if (resent) log(`${label} reconciliation re-notified ${resent} message(s)`);
     return resent;
   };
+  const runMediaRecovery = (label, staleMs) => {
+    const n = recoverPendingMedia({ stored: readStore(),
+      storeFn: storeMessage, notifyFn: notify, staleMs, logFn: log });
+    if (n) log(`${label} pending-media recovery marked ${n} download(s) failed`);
+    return n;
+  };
 
   // N3/R3/R4: deliver persisted+memory notify retries, then reconcile
   // stored-but-never-notified messages (24h window), before connecting.
@@ -2113,6 +2277,8 @@ async function cmdWatch() {
       log(`notify retry on startup: delivered=${r.delivered} remaining=${r.remaining}`);
     }
     runReconcile('startup');
+    // No download from a previous process can still be running.
+    runMediaRecovery('startup', 0);
   } catch (e) { log(`startup notify reconciliation failed: ${e.message}`); }
   try { compactSendFiles({}); } catch (e) { log(`send file compaction failed: ${e.message}`); }
 
@@ -2149,6 +2315,8 @@ async function cmdWatch() {
     }
     try { runReconcile('periodic'); }
     catch (e) { log(`periodic reconciliation failed: ${e.message}`); }
+    try { runMediaRecovery('periodic'); } // stale pending only
+    catch (e) { log(`periodic pending-media recovery failed: ${e.message}`); }
   }, 30000);
   setInterval(() => {
     try { compactSendFiles({}); } catch (e) {
@@ -3053,12 +3221,13 @@ async function cmdDryRun() {
         { mediaDir:tmpM, download: async()=>{ throw new Error('gone'); } });
       check('media failure recorded not thrown', !!fail.error && /gone/.test(fail.error));
       // end-to-end handleIncoming carries media path in store+notify
-      const storedM=[], notifiedM=[];
+      const storedM=[], notifiedM=[], tasksM=[];
       const stM={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
       const rM = await handleIncoming(img, { rules:[], state:stM, storedIds:new Set(),
         store:(r)=>storedM.push(r), notify:(e)=>{notifiedM.push(e);return true;},
         saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
-        mediaDir:tmpM, downloadMedia: async()=>Buffer.from('fakejpeg') });
+        mediaDir:tmpM, mediaTasks:tasksM, downloadMedia: async()=>Buffer.from('fakejpeg') });
+      await Promise.all(tasksM); // W2: download is background now
       check('media pending first, then media_ready with path', rM==='notified' &&
             storedM[0].media.status==='pending' && !storedM[0].media.path &&
             notifiedM[0].media.status==='pending' &&
@@ -3069,12 +3238,13 @@ async function cmdDryRun() {
             storedM[1].media.path===notifiedM[1].media.path);
       const img2 = { key:{id:'IMG2',remoteJid:'201234567890@s.whatsapp.net'},
         message:{ imageMessage:{ mimetype:'image/png' } } };
-      const stored2=[], notified2=[];
+      const stored2=[], notified2=[], tasks2=[];
       const st2={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
       const r2 = await handleIncoming(img2, { rules:[], state:st2, storedIds:new Set(),
         store:(r)=>stored2.push(r), notify:(e)=>{notified2.push(e);return true;},
         saveState:()=>{}, send:async()=>'x', log:()=>{}, lidMap:loadLidMap(path.join(tmpM,'lid.json')),
-        mediaDir:tmpM, downloadMedia: async()=>{ throw new Error('expired'); } });
+        mediaDir:tmpM, mediaTasks:tasks2, downloadMedia: async()=>{ throw new Error('expired'); } });
+      await Promise.all(tasks2);
       check('media download failure does not block message', r2==='notified' &&
             stored2[0].media.status==='pending' &&
             notified2[0].text==='(image)' &&
@@ -3118,6 +3288,130 @@ async function cmdDryRun() {
         downloadMedia: async()=>{ throw new Error('must not download viewOnce'); } });
       check('media viewOnce not downloaded by default',
             /viewOnce/.test(storedV[0].mediaError) && notifiedV.length===1);
+      // W3: nested viewOnce (ephemeral > viewOnce) + part-level flag
+      const voNested = { key:{id:'VO2',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ ephemeralMessage:{ message:{ viewOnceMessage:{ message:{
+          imageMessage:{ mimetype:'image/jpeg' } } } } } } };
+      check('W3 nested viewOnce detected', mediaInfoOf(voNested).viewOnce===true);
+      const voFlag = { key:{id:'VO3',remoteJid:'201234567890@s.whatsapp.net'},
+        message:{ imageMessage:{ mimetype:'image/jpeg', viewOnce:true } } };
+      check('W3 part viewOnce flag detected', mediaInfoOf(voFlag).viewOnce===true);
+      const storedVN=[], notifiedVN=[];
+      const stVN={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+      await handleIncoming(voNested, { rules:[], state:stVN, storedIds:new Set(),
+        store:(r)=>storedVN.push(r), notify:(e)=>{notifiedVN.push(e);return true;},
+        saveState:()=>{}, send:async()=>'x', log:()=>{},
+        lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+        downloadMedia: async()=>{ throw new Error('must not download nested viewOnce'); } });
+      check('W3 nested viewOnce stored+notified as viewOnce, not downloaded',
+            storedVN[0].media.viewOnce===true &&
+            notifiedVN[0].media.viewOnce===true &&
+            /viewOnce/.test(storedVN[0].mediaError) && notifiedVN.length===1);
+      // W1: reconcile must skip media_update rows (no dup notify,
+      // no pending clear from their empty text)
+      { const notifiedW=[]; const stW={seenIds:['IMG1'],pendingNotifyIds:[],
+          ruleStages:{},pendingStages:{[rule.name]:{stage:'confirm',
+            proposedNextStage:'bargain',msgId:'keepme',at:ts(),suggestedReply:'x'}},
+          history:[]};
+        const resentW = reconcileNotifications({
+          stored:[{id:'IMG1',number:rule.number,text:'car',at:ts(),
+                   media:{type:'image',status:'pending'}},
+                  {id:'IMG1:media',mediaUpdateFor:'IMG1',number:rule.number,
+                   text:'',at:ts(),media:{type:'image',status:'ready',path:'/x/IMG1.jpg'}}],
+          seenIds:['IMG1'],
+          notifications:[{msgId:'IMG1',type:'rule_message'}],
+          notifyFn:(e)=>{notifiedW.push(e);return true;},
+          rules:example.rules, state:stW, saveStateFn:()=>{} });
+        check('W1 reconcile skips :media rows, pending untouched',
+              resentW===0 && notifiedW.length===0 &&
+              !!stW.pendingStages[rule.name]); }
+      // W2: hard timeout - downloader never resolves
+      const hangDl = await downloadInboundMedia(img, {...info,size:null},
+        { mediaDir:tmpM, timeoutMs:50, download: ()=>new Promise(()=>{}) });
+      check('W2 hung downloader times out', !!hangDl.error &&
+            /timed out/.test(hangDl.error));
+      // W2: hard timeout - stream stalls after one chunk
+      let stallDestroyed=false;
+      const stall = new Readable({ read(){ if(!this._sent){this._sent=true;
+        this.push(Buffer.from('ab')); } } });
+      stall.on('close',()=>{stallDestroyed=true;});
+      const stallRes = await downloadInboundMedia(img, {...info,size:null},
+        { mediaDir:tmpM, timeoutMs:60, download: async()=>stall });
+      await new Promise((r)=>setTimeout(r,20));
+      check('W2 stalled stream times out+destroyed, tmp gone',
+            !!stallRes.error && /timed out/.test(stallRes.error) &&
+            (stallDestroyed || stall.destroyed) &&
+            !fs.readdirSync(tmpM).some((f)=>f.includes('.tmp-')));
+      // W2: handleIncoming does not block on a slow download;
+      // the next message in the batch is processed first
+      { const order=[]; const tasksW=[];
+        const stW2={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+        const slowImg = { key:{id:'SLOW1',remoteJid:'201234567890@s.whatsapp.net'},
+          message:{ imageMessage:{ mimetype:'image/jpeg', caption:'slow' } } };
+        const depsW = { rules:[], state:stW2, storedIds:new Set(),
+          store:()=>{}, notify:(e)=>{order.push(e.type+':'+e.msgId);return true;},
+          saveState:()=>{}, send:async()=>'x', log:()=>{},
+          lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+          mediaTasks:tasksW, mediaTimeoutMs:80,
+          downloadMedia: ()=>new Promise(()=>{}) };
+        const rSlow = await handleIncoming(slowImg, depsW);
+        const rNext = await handleIncoming(
+          { key:{id:'NEXT1',remoteJid:'201234567890@s.whatsapp.net'},
+            message:{ conversation:'next please' } }, depsW);
+        check('W2 slow media does not block next message',
+              rSlow==='notified' && rNext==='notified' &&
+              order.join(',')==='message:SLOW1,message:NEXT1');
+        await Promise.all(tasksW);
+        check('W2 background download later reports media_failed',
+              order[2]==='media_failed:SLOW1'); }
+      // quota: concurrent downloads reserve declared size
+      { const tmpQ = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunQ-'));
+        try {
+          let releaseFirst; const gate=new Promise((r)=>{releaseFirst=r;});
+          const first = downloadInboundMedia({key:{id:'Q1'}}, {...info,size:60},
+            { mediaDir:tmpQ, totalMaxBytes:100,
+              download: async()=>{ await gate; return Buffer.from('x'.repeat(60)); } });
+          await new Promise((r)=>setTimeout(r,20));
+          const second = await downloadInboundMedia({key:{id:'Q2'}}, {...info,size:60},
+            { mediaDir:tmpQ, totalMaxBytes:100,
+              download: async()=>Buffer.from('y'.repeat(60)) });
+          releaseFirst(); const firstRes = await first;
+          check('quota reservation blocks second concurrent download',
+                !!firstRes.path && !!second.error && /quota/.test(second.error));
+        } finally { fs.rmSync(tmpQ,{recursive:true,force:true}); } }
+      // retention: foreign files untouched + uncounted
+      { const foreign = path.join(tmpM,'family photo.jpg');
+        fs.writeFileSync(foreign,'keep'); const past=new Date(Date.now()-40*864e5);
+        fs.utimesSync(foreign,past,past);
+        const totalBefore = pruneMediaDir(tmpM, 30*864e5);
+        check('retention leaves foreign files, does not count them',
+              fs.existsSync(foreign) && isOwnMediaFileName('IMG1.jpg') &&
+              !isOwnMediaFileName('family photo.jpg') &&
+              isOwnMediaFileName('IMG1.jpg.tmp-123-456')); }
+      // pending recovery: orphaned pending -> media_failed, idempotent
+      { const storedP=[{id:'P1',number:'201234567890',jid:'201234567890@s.whatsapp.net',
+            text:'pic',at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending',viewOnce:true}},
+          {id:'P2',number:'201234567890',text:'fresh',at:ts(),
+            media:{type:'image',status:'pending'}},
+          {id:'P3',number:'201234567890',text:'done',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',status:'pending'}},
+          {id:'P3:media',mediaUpdateFor:'P3',number:'201234567890',text:'',at:ts(),
+            media:{type:'image',status:'ready',path:'/x/P3.jpg'}}];
+        const addedP=[], notifiedP=[];
+        const nP = recoverPendingMedia({ stored:storedP,
+          storeFn:(r)=>addedP.push(r),
+          notifyFn:(e)=>{notifiedP.push(e);return true;}, logFn:()=>{} });
+        check('pending recovery marks orphan failed, skips fresh/done',
+              nP===1 && addedP[0].mediaUpdateFor==='P1' &&
+              addedP[0].media.status==='failed' &&
+              addedP[0].media.viewOnce===true &&
+              notifiedP[0].type==='media_failed' && notifiedP[0].msgId==='P1');
+        const nP2 = recoverPendingMedia({ stored:[...storedP,...addedP],
+          storeFn:(r)=>addedP.push(r),
+          notifyFn:(e)=>{notifiedP.push(e);return true;}, logFn:()=>{} });
+        check('pending recovery idempotent', nP2===0); }
     } finally { fs.rmSync(tmpM,{recursive:true,force:true}); }
   }
 
@@ -3208,4 +3502,5 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    resolveIncoming, rememberMapping, loadLidMap, saveLidMap,
                    interpretOnWhatsApp, lookupOnWhatsApp, createRateLimiter,
                    parseSendArgs, compactCheckFiles, isLidJid, mediaInfoOf,
-                   mediaFileName, mediaExtFor, downloadInboundMedia, pruneMediaDir, unwrapMessage };
+                   mediaFileName, mediaExtFor, downloadInboundMedia, pruneMediaDir, unwrapMessage,
+                   isOwnMediaFileName, recoverPendingMedia };

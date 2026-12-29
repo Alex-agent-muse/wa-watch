@@ -162,7 +162,7 @@ WhatsApp 现在用 LID 寻址：首发前经 `onWhatsApp` 解析，入站 `@lid`
 消息用 `senderPn` 还原手机号，号码↔LID 映射缓存于 `data/lid-map.json`
 （双向，`wa read`/规则按手机号匹配，缓存命中不再查询）。
 查询 10 秒超时（超时不算发送不确定）；查询无结果只报「无结果重试」，
-只有明确 `exists=false` 才报未注册。`wa check` 默认限 60 次/小时、
+`onWhatsApp` 返回空数组才报未注册，返回 undefined 是查询失败重试。未映射 LID 发送者记为 `lid:<digits>`（不是手机号），可用 `wa send lid:<digits> <文本>` 直接回复该会话、`wa read lid:<digits>` 查看。映射缓存 30 天过期重查；首发限流计数持久化、缓存命中也计数。`wa check` 默认限 60 次/小时、
 陌生号码首发限 20 个/天（`WA_CHECK_PER_HOUR` /
 `WA_FIRST_CONTACT_PER_DAY` 可调），防触发风控。
 

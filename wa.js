@@ -156,7 +156,7 @@ function normalizeNumber(raw) {
   if (n.startsWith('00')) n = n.slice(2);
   return n;
 }
-function jidOf(number) { return `${normalizeNumber(number)}@s.whatsapp.net`; }
+function jidOf(number) { const m=/^lid:(\d+)$/.exec(String(number||'')); return m ? m[1]+'@lid' : `${normalizeNumber(number)}@s.whatsapp.net`; }
 function numberOfJid(jid) { return String(jid || '').split('@')[0]; }
 const isLidJid = (jid) => String(jid||'').endsWith('@lid');
 // T1/T4: persistent number<->LID mapping cache. Shape:
@@ -164,8 +164,8 @@ const isLidJid = (jid) => String(jid||'').endsWith('@lid');
 //   checkedAt: {<phone>: iso} }  (checkedAt = last onWhatsApp query)
 function loadLidMap(file = LID_MAP_FILE) {
   try { const m = JSON.parse(fs.readFileSync(file,'utf8'));
-    return { byNumber:m.byNumber||{}, byLid:m.byLid||{}, checkedAt:m.checkedAt||{} };
-  } catch(e){ return { byNumber:{}, byLid:{}, checkedAt:{} }; }
+    return { byNumber:m.byNumber||{}, byLid:m.byLid||{}, checkedAt:m.checkedAt||{}, firstContacts:m.firstContacts||[] };
+  } catch(e){ return { byNumber:{}, byLid:{}, checkedAt:{}, firstContacts:[] }; }
 }
 function saveLidMap(map, file = LID_MAP_FILE) {
   ensureData();
@@ -191,14 +191,18 @@ function resolveIncoming(msg, map) {
   const pn = key.senderPn || key.remoteJidAlt || key.participantPn || '';
   let number = pn && !isLidJid(pn) ? normalizeNumber(numberOfJid(pn)) : '';
   let learned = false;
-  if (number) learned = rememberMapping(map, number, jid);
-  else if (map.byLid[lid]) number = map.byLid[lid];
-  return { number: number || lid, lid, unresolved: !number, learned };
+  // U4: only learn from inbound; fromMe senderPn is our own number.
+  if (number && !key.fromMe) learned = rememberMapping(map, number, jid);
+  else if (!number && map.byLid[lid]) number = map.byLid[lid];
+  // U3: unresolved LID is NOT a phone number; tag it lid:<digits>.
+  return { number: number || ('lid:' + lid), lid, unresolved: !number, learned };
 }
 /** T5: only a definite exists=false is "not on WhatsApp"; empty /
  *  undefined / malformed results are 'unknown' (throttle/transient). */
 function interpretOnWhatsApp(res) {
-  if (!Array.isArray(res) || !res.length) return { status:'unknown', hit:null };
+  // U1: Baileys returns [] for unregistered, undefined on failure.
+  if (Array.isArray(res) && !res.length) return { status:'not_on_whatsapp', hit:null };
+  if (!Array.isArray(res)) return { status:'unknown', hit:null };
   const hit = res.find((r)=>r && r.exists);
   if (hit) return { status:'exists', hit };
   if (res.some((r)=>r && r.exists === false)) return { status:'not_on_whatsapp', hit:null };
@@ -1181,6 +1185,9 @@ async function handleIncoming(msg, deps) {
 
 // ---------- send queue (P0-1, N1/N2) ----------
 function validateSendNumber(number) {
+  // U3: lid:<digits> addresses an unmapped LID conversation directly.
+  const lidM = /^lid:(\d{7,20})$/.exec(String(number||'').trim());
+  if (lidM) return 'lid:' + lidM[1];
   const n = normalizeNumber(number);
   if (!/^\d{7,15}$/.test(n)) {
     throw new Error(`invalid phone number ${JSON.stringify(number)} (need 7-15 digits, international format)`);
@@ -1799,12 +1806,13 @@ function printMessages(list) {
 }
 function cmdInbox(limit) { printMessages(readStore().slice(-limit)); }
 function cmdRead(number, limit) {
-  const n = normalizeNumber(number);
+  const lidArg = /^lid:(\d+)$/.exec(String(number||'').trim());
+  const n = lidArg ? lidArg[1] : normalizeNumber(number);
   const map = loadLidMap(); // T1: phone <-> LID both find the thread
   const phone = map.byLid[n] || n;
   const lid = map.byNumber[phone] ? numberOfJid(map.byNumber[phone]) : null;
   printMessages(readStore().filter((m) =>
-    m.number === phone || m.number === n ||
+    m.number === phone || m.number === n || m.number === 'lid:' + n ||
     (lid && (m.lid === lid || m.number === lid))).slice(-limit));
 }
 
@@ -1869,7 +1877,11 @@ function cmdRules(sub, arg, arg2) {
 }
 
 /** T6: drop check queue/results older than maxAgeMs. */
-function compactCheckFiles({ queueFile = CHECK_QUEUE, resultsFile = CHECK_RESULTS,
+function compactCheckFiles(opts = {}) { // U6 same lock discipline as send files
+  const lockBase = (opts.queueFile || CHECK_QUEUE) + '.compact.lock';
+  return withFileLock(lockBase, () => compactCheckFilesLocked(opts));
+}
+function compactCheckFilesLocked({ queueFile = CHECK_QUEUE, resultsFile = CHECK_RESULTS,
                              maxAgeMs = 24*60*60*1000, now = Date.now() } = {}) {
   let dropped = 0;
   for (const file of [queueFile, resultsFile]) {
@@ -1940,11 +1952,15 @@ async function cmdWatch() {
   const persistLidMap = () => { try { saveLidMap(lidMap); }
     catch(e){ log(`lid-map save failed: ${e.message}`); } };
   // Seed cache from stored @lid rows that already resolved + sent rows
-  for (const m of stored) if (m.lid && m.number && m.number !== m.lid)
+  for (const m of stored) if (!m.fromMe && m.lid && m.number && m.number !== m.lid && !String(m.number).startsWith('lid:'))
     rememberMapping(lidMap, m.number, m.lid + '@lid');
   const checkLimiter = createRateLimiter(CHECK_PER_HOUR, 60*60*1000); // T4
   const firstContactLimiter = createRateLimiter(FIRST_CONTACT_PER_DAY, 24*60*60*1000);
-  const knownNumbers = new Set(stored.map((m)=>m.number).filter(Boolean));
+  // U2: persisted across restarts (lid-map firstContacts timestamps)
+  for (const t of (lidMap.firstContacts||[])) if (Date.now()-t < 24*60*60*1000) firstContactLimiter.record(t);
+  const recordFirstContact = () => { const now=Date.now(); firstContactLimiter.record(now);
+    lidMap.firstContacts = [...(lidMap.firstContacts||[]), now].filter((t)=>now-t<24*60*60*1000); persistLidMap(); };
+  const knownNumbers = new Set(stored.map((m)=>m.number).filter((n)=>n && !String(n).startsWith('lid:')));
   let currentSock = null;
   let connected = false;
   let lastConnectedAt = null;
@@ -2045,21 +2061,26 @@ async function cmdWatch() {
     // cancel/TTL re-check before the actual send; T5: unknown != absent.
     let targetJid = jid;
     const number = numberOfJid(jid);
-    if (jid.endsWith('@s.whatsapp.net') && lidMap.byNumber[number]) {
+    // U2: first-contact cap applies on cache hits too (no bypass).
+    const firstContact = jid.endsWith('@s.whatsapp.net') && !knownNumbers.has(number);
+    if (firstContact && !firstContactLimiter.allow()) {
+      const err = new Error(`first-contact rate limit (${FIRST_CONTACT_PER_DAY}/day) reached; not sent`);
+      err.code = 'rate_limited'; throw err;
+    }
+    // U7: mapping cache expires after 30d -> re-query.
+    const cacheFresh = lidMap.checkedAt[number] &&
+      Date.now() - Date.parse(lidMap.checkedAt[number]) < 30*24*60*60*1000;
+    if (jid.endsWith('@s.whatsapp.net') && lidMap.byNumber[number] && cacheFresh) {
       targetJid = lidMap.byNumber[number]; // T4 cache hit, no query
+      if (firstContact) recordFirstContact();
     } else if (jid.endsWith('@s.whatsapp.net') && currentSock.onWhatsApp) {
-      const firstContact = !knownNumbers.has(number);
-      if (firstContact && !firstContactLimiter.allow()) {
-        const err = new Error(`first-contact rate limit (${FIRST_CONTACT_PER_DAY}/day) reached; not sent`);
-        err.code = 'rate_limited'; throw err;
-      }
       let res;
       try { res = await lookupOnWhatsApp(currentSock, jid); }
       catch (e) { if (!e.code) e.code='lookup_failed'; throw e; }
       lidMap.checkedAt[number] = ts(); persistLidMap();
       const { status, hit } = interpretOnWhatsApp(res);
       if (status === 'not_on_whatsapp') {
-        const err=new Error(`number ${number} is not on WhatsApp (onWhatsApp exists=false)`);
+        const err=new Error(`number ${number} is not on WhatsApp (onWhatsApp: no account)`);
         err.code='not_on_whatsapp'; throw err;
       }
       if (status === 'unknown') {
@@ -2069,7 +2090,7 @@ async function cmdWatch() {
       }
       targetJid = hit.lid || hit.jid || jid;
       if (hit.lid && rememberMapping(lidMap, number, hit.lid)) persistLidMap();
-      if (firstContact) firstContactLimiter.record();
+      if (firstContact) recordFirstContact();
       log(`onWhatsApp ${number} exists, sending to ${targetJid}`);
     }
     // T3: a cancel/TTL expiry during lookup must stop the send.
@@ -2077,7 +2098,6 @@ async function cmdWatch() {
       const err = new Error('cancelled/expired during lookup; not sent');
       err.code = 'cancelled'; throw err;
     }
-    knownNumbers.add(number);
     // R7: a hung sendMessage must not wedge drain forever. Timeout
     // does not cancel the underlying send - it may still land, so
     // the error says so and dedup guards an immediate identical retry.
@@ -2092,6 +2112,7 @@ async function cmdWatch() {
             e.uncertain = true; reject(e); }, SEND_SOCKET_TIMEOUT_MS);
         }),
       ]);
+      if (jid.endsWith('@s.whatsapp.net')) knownNumbers.add(number); // U7 after success
       return sent.key.id;
     } catch (e) {
       if (/bad-request/i.test(e.message||'')) {
@@ -2148,20 +2169,20 @@ async function cmdWatch() {
   };
   setInterval(drain, 1000);
   let checking = false; // T6: no re-entry while a query is outstanding
-  const checkAttempts = new Map();
+  const checkAttempts = new Map(); const abandonedChecks = new Set(); // U5
   const drainChecks = async () => {
     if (!currentSock || !connected || checking) return;
     checking = true;
     try {
       const done = new Set(readJsonl(CHECK_RESULTS).map((r)=>r.id));
       for (const rec of readJsonl(CHECK_QUEUE)) {
-        if (done.has(rec.id)) continue;
+        if (done.has(rec.id) || abandonedChecks.has(rec.id)) continue; // U5 truly give up
         const queuedAt = Date.parse(rec.at) || Date.now();
         let out;
         if (Date.now() - queuedAt > CHECK_TTL_MS) { // T6 TTL
           out = { id:rec.id, at:ts(), number:rec.number, exists:null,
                   error:'check expired in queue (TTL), not queried' };
-        } else if (lidMap.byNumber[rec.number]) { // T4 cache, no query
+        } else if (lidMap.byNumber[rec.number] && lidMap.checkedAt[rec.number] && Date.now()-Date.parse(lidMap.checkedAt[rec.number])<30*24*60*60*1000) { // T4 cache, U7 30d expiry
           out = { id:rec.id, at:ts(), number:rec.number, exists:true,
                   jid:jidOf(rec.number), lid:lidMap.byNumber[rec.number],
                   cached:true };
@@ -2194,7 +2215,7 @@ async function cmdWatch() {
           const n = (checkAttempts.get(rec.id)||0) + 1;
           checkAttempts.set(rec.id, n);
           log(`check result write failed (${n}/5): ${e.message}`);
-          if (n >= 5) { checkAttempts.delete(rec.id);
+          if (n >= 5) { checkAttempts.delete(rec.id); abandonedChecks.add(rec.id);
             notify({ type:'daemon_error',
                      text:`wa check 结果写失败 5 次已放弃（id=${rec.id}）：${e.message}` }); }
           break;
@@ -2820,7 +2841,7 @@ async function cmdDryRun() {
     const r2 = resolveIncoming({ key:{ id:'t1b', remoteJid:'999888777@lid' } }, map);
     check('T1 cached LID resolves without senderPn', r2.number==='201234567890');
     const r3 = resolveIncoming({ key:{ id:'t1c', remoteJid:'111222333@lid' } }, map);
-    check('T1 unknown LID unresolved, digits kept', r3.unresolved && r3.number==='111222333');
+    check('U3 unknown LID unresolved, lid: tagged', r3.unresolved && r3.number==='lid:111222333');
     const stT = { seenIds:[], ruleStages:{}, pendingStages:{}, history:[] };
     let entryT=null, storedT=null;
     await handleIncoming(lidMsg, { ...deps1, state:stT, storedIds:new Set(),
@@ -2830,9 +2851,13 @@ async function cmdDryRun() {
           entryT && entryT.rule===rule.name && entryT.number==='201234567890' &&
           entryT.lid==='999888777' && storedT.number==='201234567890');
   }
-  check('T5 empty lookup is unknown, not absent',
-        interpretOnWhatsApp([]).status==='unknown' &&
+  check('U1 empty array = unregistered, undefined = unknown',
+        interpretOnWhatsApp([]).status==='not_on_whatsapp' &&
         interpretOnWhatsApp(undefined).status==='unknown');
+  { const m2={byNumber:{},byLid:{},checkedAt:{}};
+    const rf=resolveIncoming({key:{id:'u4',remoteJid:'555@lid',fromMe:true,senderPn:'201111111111@s.whatsapp.net'}},m2);
+    check('U4 fromMe does not learn mapping', !rf.learned && !m2.byLid['555']);
+    check('U3 lid: send target', validateSendNumber('lid:111222333')==='lid:111222333' && jidOf('lid:111222333')==='111222333@lid'); }
   check('T5 definite exists=false is not_on_whatsapp',
         interpretOnWhatsApp([{exists:false,jid:'x'}]).status==='not_on_whatsapp');
   check('T5 exists hit wins',

@@ -1,8 +1,9 @@
 {
   "rules": [
     {
-      "comment": "Example: private-driver price negotiation with a placeholder number. Confirm details first, bargain last. Never book/pay/send personal info. Replace number/prices/currency with your own in data/rules.json.",
+      "comment": "Example: private-driver price negotiation with a placeholder number. Confirm details first, bargain last. Never book/pay/send personal info. Replace number/prices/currency with your own in data/rules.json. Auto-reply is OFF by default (autoReply:false): reply texts are suggestions only. Set autoReply:true AND a non-null reply to enable auto-reply.",
       "enabled": true,
+      "autoReply": false,
       "initialStage": "confirm",
       "name": "example-driver-negotiation",
       "number": "201234567890",
@@ -17,33 +18,36 @@
             {
               "next": "done",
               "note": "driver quoted price in range -> wait reply, user decides final",
-              "reply": "Please wait, I confirm with my partner.",
+              "reply": null,
               "when": {
                 "priceBetween": [
                   2500,
                   3300
                 ]
-              }
+              },
+              "suggestedReply": "Please wait, I confirm with my partner."
             },
             {
               "next": "done",
               "note": "driver seems to accept 3000 -> wait reply, user decides final",
-              "reply": "Please wait, I confirm with my partner.",
+              "reply": null,
               "when": {
                 "any": [
                   "\\b(yes|ok|okay|agree|deal|accept|sure)\\b"
                 ]
-              }
+              },
+              "suggestedReply": "Please wait, I confirm with my partner."
             },
             {
               "next": "done",
               "note": "driver insists (likely 3300) -> wait reply, user decides",
-              "reply": "Please wait, I confirm with my partner.",
+              "reply": null,
               "when": {
                 "any": [
                   "\\b(no|not possible|cannot|can't|cant|last price|final)\\b"
                 ]
-              }
+              },
+              "suggestedReply": "Please wait, I confirm with my partner."
             }
           ]
         },
@@ -71,7 +75,7 @@
             {
               "next": "bargain",
               "note": "details confirmed -> bargain 3000 EGP",
-              "reply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in? If yes, we book with you now.",
+              "reply": null,
               "when": {
                 "any": [
                   "\\begp\\b",
@@ -94,12 +98,13 @@
                   "\\bno extra\\b",
                   "\\b(3\\.5|4)\\s*(hours?|hrs?|h)\\b"
                 ]
-              }
+              },
+              "suggestedReply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in?"
             },
             {
               "next": "bargain",
               "note": "details confirmed (>=2 signals) -> bargain 3000 EGP",
-              "reply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in? If yes, we book with you now.",
+              "reply": null,
               "when": {
                 "minSignals": 2,
                 "signals": [
@@ -116,7 +121,8 @@
                   "\\bno extra\\b",
                   "\\b(3\\.5|4)\\s*(hours?|hrs?|h)\\b"
                 ]
-              }
+              },
+              "suggestedReply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in?"
             }
           ]
         },

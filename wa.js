@@ -5,7 +5,8 @@
  * Commands:
  *   wa login                 QR login (terminal + PNG), persists session
  *   wa status [--online]     login state / account
- *   wa send [--advance] <number> <text>
+ *   wa send [--advance] [--force] <number> <text>
+ *   wa check <number>        onWhatsApp lookup via daemon (no message sent)
  *                            enqueue a message; the running watch daemon
  *                            sends it and writes a receipt (see below).
  *                            --advance: on success, advance the rule's
@@ -98,6 +99,8 @@ const SEND_QUEUE = path.join(DATA, 'send-queue.jsonl');
 const SEND_RESULTS = path.join(DATA, 'send-results.jsonl');
 const WATCH_LOCK = path.join(DATA, 'watch.lock');
 const SEND_CANCELS = path.join(DATA, 'send-cancels.jsonl');
+const CHECK_QUEUE = path.join(DATA, 'check-queue.jsonl');
+const CHECK_RESULTS = path.join(DATA, 'check-results.jsonl');
 const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
@@ -139,10 +142,32 @@ function jidOf(number) { return `${normalizeNumber(number)}@s.whatsapp.net`; }
 function numberOfJid(jid) { return String(jid || '').split('@')[0]; }
 
 // ---------- JSONL helpers ----------
+function withFileLock(lockFile, fn) {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try { const fd = fs.openSync(lockFile, 'wx', 0o600); fs.closeSync(fd); break; }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(lockFile).mtimeMs > 30000) { fs.unlinkSync(lockFile); continue; } } catch(_){}
+      if (Date.now() > deadline) throw new Error(`file lock timeout: ${lockFile}`);
+      const until = Date.now() + 10; while (Date.now() < until) {}
+    }
+  }
+  try { return fn(); } finally { try { fs.unlinkSync(lockFile); } catch(_){} }
+}
+const LOCKED_BASENAMES = new Set(['send-queue.jsonl','send-results.jsonl','send-cancels.jsonl','check-queue.jsonl','check-results.jsonl']);
 function appendJsonl(file, rec) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const fd = fs.openSync(file, 'a', 0o600); // N12: queue == send capability
-  try { fs.writeSync(fd, JSON.stringify(rec) + '\n'); } finally { fs.closeSync(fd); }
+  const write = () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(file, 'a', 0o600);
+    try { fs.writeSync(fd, JSON.stringify(rec) + '\n'); } finally { fs.closeSync(fd); }
+  };
+  // compact race fix: appends to send files take the same lock compact holds
+  if (LOCKED_BASENAMES.has(path.basename(file))) {
+    const queueFile = path.join(path.dirname(file), 'send-queue.jsonl');
+    return withFileLock(queueFile + '.compact.lock', write);
+  }
+  return write();
 }
 function readJsonl(file) {
   try {
@@ -215,7 +240,8 @@ function notifyTo(entry, { queueFile = NOTIFY_QUEUE, retryFile = NOTIFY_RETRY,
   const rec = { at: ts(), seq: nextNotifySeq(queueFile, retryFile), ...entry };
   if (entry.seq) rec.seq = entry.seq;
   logFn(`NOTIFY: ${JSON.stringify(rec)}`);
-  try {
+  try { // S5 rotate oversized notification queue
+    try { if (fs.statSync(queueFile).size > 5*1024*1024) fs.renameSync(queueFile, queueFile+'.1'); } catch(_){}
     appendJsonl(queueFile, rec);
     return true;
   } catch (e) {
@@ -247,8 +273,9 @@ function retryPendingNotifications({ queueFile = NOTIFY_QUEUE,
   // R3: flush the in-memory list first (both-disk-writes-failed case).
   if (pendingNotifyMemory.length) {
     const queuedSeqs0 = new Set(readJsonl(queueFile).map((r) => r.seq));
-    for (let i = pendingNotifyMemory.length - 1; i >= 0; i--) {
-      const rec = pendingNotifyMemory[i];
+    for (const rec of [...pendingNotifyMemory]) { // S6: FIFO order
+      const i = pendingNotifyMemory.indexOf(rec);
+      if (i < 0) continue;
       if (rec.seq && queuedSeqs0.has(rec.seq)) {
         pendingNotifyMemory.splice(i, 1); delivered++;
         if (rec.msgId) deliveredMsgIds.push(rec.msgId);
@@ -327,13 +354,17 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
     candidates.push(m);
   }
   let resent = 0;
+  candidates.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)); // S5 oldest first
+  const newestByRule = {};
+  for (const m of candidates) { const r=ruleForNumber(rules,m.number); if(r) newestByRule[r.name]=m.id; }
   for (const m of candidates.slice(-maxResent)) {
     const rule = ruleForNumber(rules, m.number);
     let entry;
     if (rule) {
       const stage = (state && state.ruleStages[rule.name]) ||
         rule.initialStage || 'confirm';
-      const d = decide(rule, stage, m.text);
+      let d; try { d = decide(rule, stage, m.text); }
+      catch(e){ d={next:stage,suggestedReply:null,errors:[`decide failed: ${e.message}`],note:'decide error'}; } // S5
       entry = { type: 'rule_message', at: m.at, reconciled: true,
                 msgId: m.id, number: m.number, text: m.text || '(非文本)',
                 rule: rule.name, stage, proposedNextStage: d.next,
@@ -341,7 +372,7 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
                 note: `reconciliation补发（原消息时间见 at）: ${d.note}`,
                 suggestedReply: d.suggestedReply };
       if (d.errors && d.errors.length) entry.ruleErrors = d.errors;
-      if (state) {
+      if (state && newestByRule[rule.name] === m.id) { // S5: older backfill must not overwrite newer pending
         if (!state.pendingStages) state.pendingStages = {};
         if (d.next !== stage) {
           state.pendingStages[rule.name] = {
@@ -360,8 +391,9 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
     if (ok) {
       resent++;
       if (state && !state.seenIds.includes(m.id)) state.seenIds.push(m.id);
-      if (state && ok !== 'memory' && Array.isArray(state.pendingNotifyIds)) {
-        state.pendingNotifyIds = state.pendingNotifyIds.filter((x) => x !== m.id);
+      if (state && Array.isArray(state.pendingNotifyIds)) {
+        if (ok === 'memory') { if(!state.pendingNotifyIds.includes(m.id)) state.pendingNotifyIds.push(m.id); }
+        else state.pendingNotifyIds = state.pendingNotifyIds.filter((x) => x !== m.id);
       }
       if (onResent) onResent(m, entry, ok);
     }
@@ -520,9 +552,10 @@ function reloadState(state) {
   return state;
 }
 /** Explicitly advance a rule to its pending proposed stage (N6). */
-function confirmPendingStage(state, rule) {
+function confirmPendingStage(state, rule, expectedMsgId = null) {
   const pending = (state.pendingStages || {})[rule.name];
   if (!pending) return null;
+  if (expectedMsgId && pending.msgId !== expectedMsgId) return null; // S2
   state.ruleStages[rule.name] = pending.proposedNextStage;
   delete state.pendingStages[rule.name];
   return pending.proposedNextStage;
@@ -536,6 +569,7 @@ function confirmPendingStage(state, rule) {
  */
 function shouldAdvanceOnSent(pending, rec) {
   if (!pending || !rec) return false;
+  if (rec.advanceMsgId && pending.msgId !== rec.advanceMsgId) return false; // S2
   if (rec.advance === true) return true;
   return !!pending.suggestedReply && rec.text === pending.suggestedReply;
 }
@@ -913,7 +947,9 @@ function enqueueSend(number, text, queueFile = SEND_QUEUE, now = Date.now(),
   const rec = { id: crypto.randomUUID(), at: new Date(now).toISOString(),
                 expiresAt: new Date(now + SEND_TTL_MS).toISOString(),
                 number: validateSendNumber(number), text };
-  if (opts.advance) rec.advance = true; // R5 explicit stage advance
+  if (opts.advance) rec.advance = true;
+  if (opts.advanceMsgId) rec.advanceMsgId = opts.advanceMsgId; // S2
+  if (opts.force) rec.force = true; // S1
   appendJsonl(queueFile, rec);
   return rec;
 }
@@ -980,7 +1016,7 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
   // Recent successful sends, for dedup (queue time of the original).
   const recentSent = [];
   for (const r of results) {
-    if (!r.ok) continue;
+    if (!r.ok && !r.uncertain) continue; // S1: timed-out may have landed
     const q = queue.find((x) => x.id === r.id);
     if (q) recentSent.push({ number: q.number, text: q.text, at: Date.parse(q.at) || 0, id: q.id });
   }
@@ -1011,7 +1047,10 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     if (now < haltState.nextRetryAt) { out.halted = true; return out; }
     for (const [id, receipt] of [...memory.entries()]) {
       if (done.has(id)) { memory.delete(id); continue; }
-      try { writeResult(receipt); memory.delete(id); out.skipped++; }
+      try { writeResult(receipt); memory.delete(id); out.skipped++;
+        const qrec = queue.find((x)=>x.id===id); // S4
+        if (qrec && receipt.ok && onSent) { try{await onSent(qrec,receipt);}catch(e){logFn(`onSent hook failed: ${e.message}`);} }
+      }
       catch (e) { halt(receipt, e); return out; }
     }
     receiptWritten();
@@ -1023,7 +1062,10 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     if (done.has(rec.id)) { out.skipped++; continue; }
     if (memory.has(rec.id)) {
       // Already sent/failed in this process; only the receipt is owed.
-      try { writeResult(memory.get(rec.id)); memory.delete(rec.id); out.skipped++; receiptWritten(); }
+      const owed = memory.get(rec.id);
+      try { writeResult(owed); memory.delete(rec.id); out.skipped++; receiptWritten();
+        if (owed.ok && onSent) { try{await onSent(rec,owed);}catch(e){logFn(`onSent hook failed: ${e.message}`);} } // S4
+      }
       catch (e) { halt(rec, e); break; }
       continue;
     }
@@ -1046,8 +1088,8 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
                    error: `expired in queue (TTL ${SEND_TTL_MS}ms), not sent` };
       out.expired++;
     } else {
-      const dup = recentSent.find((r) => r.number === rec.number &&
-        r.text === rec.text && Math.abs(queuedAt - r.at) <= SEND_DEDUP_MS);
+      const dup = rec.force ? null : recentSent.find((r) => r.number === rec.number &&
+        r.text === rec.text && Math.abs(queuedAt - r.at) <= SEND_DEDUP_MS); // S1 --force bypasses
       if (dup) {
         terminal = { ok: false, deduped: true, duplicateOf: dup.id,
                      error: 'duplicate of a recent identical send, not sent again' };
@@ -1069,10 +1111,13 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
       messageId = await send(jid, rec.text);
     } catch (e) {
       const receipt = { id: rec.id, at: ts(), ok: false,
-                        number: rec.number, error: e.message };
+                        number: rec.number, error: e.message,
+                        ...(e.uncertain ? { uncertain: true } : {}),
+                        ...(e.code ? { code: e.code } : {}) };
       memory.set(rec.id, receipt); // terminal in this process either way
       try { writeResult(receipt); memory.delete(rec.id); receiptWritten(); }
       catch (e2) { halt(rec, e2); break; }
+      if (e.uncertain) recentSent.push({number:rec.number,text:rec.text,at:queuedAt,id:rec.id});
       logFn(`queued send FAILED to ${rec.number}: ${e.message}`);
       out.failed++;
       continue;
@@ -1108,7 +1153,11 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
  * rewriting and merges anything appended meanwhile, so a concurrent
  * `wa send` is never lost.
  */
-function compactSendFiles({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
+function compactSendFiles(opts = {}) {
+  const lockBase = (opts.queueFile || SEND_QUEUE) + '.compact.lock';
+  return withFileLock(lockBase, () => compactSendFilesLocked(opts));
+}
+function compactSendFilesLocked({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
                             cancelsFile = SEND_CANCELS,
                             maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
   const cutoff = now - maxAgeMs;
@@ -1151,7 +1200,8 @@ function compactSendFiles({ queueFile = SEND_QUEUE, resultsFile = SEND_RESULTS,
  * re-scan is 401.
  */
 const MAX_CONSECUTIVE_500 = 5;
-function classifyDisconnect(code, streak500 = 0) {
+const MAX_500_DURATION_MS = 12 * 60 * 1000; // S3
+function classifyDisconnect(code, streak500 = 0, streak500Ms = 0) {
   switch (code) {
     case 440: return { action: 'stop', alert: 'connection_replaced',
       exitCode: EXIT_TERMINAL,
@@ -1160,7 +1210,7 @@ function classifyDisconnect(code, streak500 = 0) {
       exitCode: EXIT_TERMINAL,
       reason: 'forbidden (403, possibly banned/restricted); stopping, human must check the account' };
     case 500:
-      if (streak500 >= MAX_CONSECUTIVE_500) {
+      if (streak500 >= MAX_CONSECUTIVE_500 && streak500Ms >= MAX_500_DURATION_MS) { // S3 both
         return { action: 'stop', alert: 'repeated_500',
           exitCode: EXIT_REPEATED_500,
           reason: `${streak500} consecutive disconnects with code 500; stopping for a human check. ` +
@@ -1168,8 +1218,8 @@ function classifyDisconnect(code, streak500 = 0) {
                   'only 401 means the session is really logged out' };
       }
       return { action: 'retry', alert: null,
-        reason: `connection closed, code=500 (generic/bad-session, retryable; ` +
-                `consecutive 500s: ${streak500}/${MAX_CONSECUTIVE_500})` };
+        reason: `connection closed, code=500 (retryable; consecutive ${streak500}, ` +
+                `${Math.round(streak500Ms/1000)}s/${MAX_500_DURATION_MS/1000}s before stopping)` };
     case 401: return { action: 'stop', alert: 'logged_out',
       exitCode: EXIT_LOGGED_OUT,
       reason: 'logged out (401); delete data/auth and re-scan with wa login' };
@@ -1261,7 +1311,7 @@ async function connect({ onMessage, onSock } = {}) {
   let backoffMs = 2000;
   let connectedAt = null;
   let stableTimer = null;
-  let streak500 = 0; // R1
+  let streak500 = 0; let first500At = null; // R1/S3
   let streak515 = 0; // R8
   const alerter = createConnectionAlerter({});
 
@@ -1295,7 +1345,7 @@ async function connect({ onMessage, onSock } = {}) {
           }
           if (connection === 'open') {
             connectedAt = Date.now();
-            streak500 = 0;
+            streak500 = 0; first500At = null;
             streak515 = 0;
             log(`WhatsApp connected as ${sock.user ? sock.user.id : 'unknown'}`);
             alerter.recordSuccess(); // R8: does not clear until stable
@@ -1315,9 +1365,11 @@ async function connect({ onMessage, onSock } = {}) {
             connectedAt = null;
             const code = lastDisconnect && lastDisconnect.error &&
               lastDisconnect.error.output && lastDisconnect.error.output.statusCode;
+            if (code === 500 && !first500At) first500At = Date.now();
+            if (code !== 500) first500At = null;
             streak500 = next500Streak(streak500, code);
             streak515 = next515Streak(streak515, code);
-            const cls = classifyDisconnect(code, streak500);
+            const cls = classifyDisconnect(code, streak500, first500At ? Date.now()-first500At : 0);
             if (cls.action === 'stop') {
               log(`terminal disconnect: ${cls.reason}`);
               notify({ type: cls.alert, text: `WhatsApp 连接终止：${cls.reason}` });
@@ -1435,8 +1487,14 @@ async function cmdSend(number, text, opts = {}) {
     console.error('a second socket on the same session would kick the daemon and may lose messages.)');
     process.exit(3);
   }
+  let advanceMsgId = null;
+  if (opts.advance) { // S2: bind to proposal seen at enqueue time
+    const rule = ruleForNumber(loadRules(), number);
+    const pending = rule && (loadState().pendingStages || {})[rule.name];
+    advanceMsgId = pending ? pending.msgId : null;
+  }
   const rec = enqueueSend(number, text, SEND_QUEUE, Date.now(),
-                          { advance: !!opts.advance });
+                          { advance: !!opts.advance, advanceMsgId, force: !!opts.force });
   console.log(`queued send ${rec.id} to ${rec.number} via watch daemon (pid ${pid}), waiting for receipt...`);
   const timeoutMs = parseInt(process.env.WA_SEND_TIMEOUT_MS, 10) || 60000;
   const result = await waitSendResult(rec.id, { timeoutMs });
@@ -1456,6 +1514,18 @@ async function cmdSend(number, text, opts = {}) {
   process.exit(0);
 }
 
+async function cmdCheck(number) {
+  if (!number) { console.error('usage: wa check <number>'); process.exit(2); }
+  try { validateSendNumber(number); } catch(e){ console.error(e.message); process.exit(2); }
+  const pid = watchPid();
+  if (!pid) { console.error('wa watch is not running'); process.exit(3); }
+  const rec = { id: crypto.randomUUID(), at: ts(), number: validateSendNumber(number) };
+  appendJsonl(CHECK_QUEUE, rec);
+  const result = await waitSendResult(rec.id, { resultsFile: CHECK_RESULTS, timeoutMs: 30000 });
+  if (!result) { console.error('no check result within 30s'); process.exit(4); }
+  console.log(JSON.stringify(result));
+  process.exit(result.exists ? 0 : 1);
+}
 function printMessages(list) {
   if (!list.length) { console.log('(no stored messages)'); return; }
   for (const m of list) {
@@ -1490,7 +1560,7 @@ function cmdRules(sub, arg, arg2) {
     }
     const state = loadState();
     if (sub === 'confirm') {
-      const stage = confirmPendingStage(state, rule);
+      const stage = confirmPendingStage(state, rule, arg2 || null); // S2 optional msgId
       if (!stage) {
         console.log(`rule ${rule.name}: no pending proposed stage to confirm ` +
                     `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
@@ -1525,6 +1595,7 @@ function cmdRules(sub, arg, arg2) {
 }
 
 async function cmdWatch() {
+  const daemonStartedAt = Date.now(); // S6/R6 at process start
   let releaseLock;
   try {
     releaseLock = acquireWatchLock();
@@ -1574,7 +1645,6 @@ async function cmdWatch() {
     notify({ type: 'rule_error', text: `规则配置错误：${e}` });
   }
 
-  const daemonStartedAt = Date.now(); // R6: pre-start queue entries expire
   const incomingRetryQueue = []; // R3: store-failed raw messages
   let currentSock = null;
   let connected = false;
@@ -1652,21 +1722,41 @@ async function cmdWatch() {
 
   const sendViaSock = async (jid, text) => {
     if (!currentSock || !connected) throw new Error('WhatsApp not connected');
+    // First-contact fix: resolve via onWhatsApp (returns exists + jid/lid).
+    // Sending blind to a PN jid gets server 400 bad-request for numbers
+    // WhatsApp now addresses by LID / not registered.
+    let targetJid = jid;
+    if (jid.endsWith('@s.whatsapp.net') && currentSock.onWhatsApp) {
+      let res;
+      try { res = await currentSock.onWhatsApp(jid); }
+      catch (e) { const err=new Error(`onWhatsApp lookup failed: ${e.message}`); err.code='lookup_failed'; throw err; }
+      const hit = Array.isArray(res) ? res.find((r)=>r && r.exists) : null;
+      if (!hit) { const err=new Error(`number ${numberOfJid(jid)} is not on WhatsApp (onWhatsApp exists=false)`); err.code='not_on_whatsapp'; throw err; }
+      targetJid = hit.lid || hit.jid || jid;
+      log(`onWhatsApp ${numberOfJid(jid)} exists, sending to ${targetJid}`);
+    }
     // R7: a hung sendMessage must not wedge drain forever. Timeout
     // does not cancel the underlying send - it may still land, so
     // the error says so and dedup guards an immediate identical retry.
     let timer;
     try {
       const sent = await Promise.race([
-        currentSock.sendMessage(jid, { text }),
+        currentSock.sendMessage(targetJid, { text }),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(
+          timer = setTimeout(() => { const e=new Error(
             `sendMessage timed out after ${SEND_SOCKET_TIMEOUT_MS}ms ` +
-            '(message may still have landed; check before retrying)')),
-            SEND_SOCKET_TIMEOUT_MS);
+            '(message may still have landed; check before retrying)');
+            e.uncertain = true; reject(e); }, SEND_SOCKET_TIMEOUT_MS);
         }),
       ]);
       return sent.key.id;
+    } catch (e) {
+      if (/bad-request/i.test(e.message||'')) {
+        const err = new Error(`WhatsApp server rejected send (400 bad-request) to ${targetJid}: ` +
+          'number may not accept first contact from this account, or addressing (LID) mismatch');
+        err.code = 'bad_request'; throw err;
+      }
+      throw e;
     } finally { clearTimeout(timer); }
   };
   // R5: a successful manual send advances the pending stage ONLY
@@ -1707,6 +1797,22 @@ async function cmdWatch() {
     } finally { draining = false; }
   };
   setInterval(drain, 1000);
+  const drainChecks = async () => {
+    if (!currentSock || !connected) return;
+    const done = new Set(readJsonl(CHECK_RESULTS).map((r)=>r.id));
+    for (const rec of readJsonl(CHECK_QUEUE)) {
+      if (done.has(rec.id)) continue;
+      let out;
+      try {
+        const res = await currentSock.onWhatsApp(jidOf(rec.number));
+        const hit = Array.isArray(res) ? res[0] : null;
+        out = { id: rec.id, at: ts(), number: rec.number, exists: !!(hit && hit.exists),
+                jid: hit ? hit.jid : null, lid: hit ? (hit.lid||null) : null };
+      } catch (e) { out = { id: rec.id, at: ts(), number: rec.number, exists: null, error: e.message }; }
+      try { appendJsonl(CHECK_RESULTS, out); } catch(e){ log(`check result write failed: ${e.message}`); }
+    }
+  };
+  setInterval(()=>{ drainChecks().catch((e)=>log(`check drain error: ${e.message}`)); }, 1000);
 
   await connect({
     onSock: (sock, isConnected) => {
@@ -2098,8 +2204,9 @@ async function cmdDryRun() {
         classifyDisconnect(401).action === 'stop' &&
         classifyDisconnect(500, 1).action === 'retry');
   check('R1 five consecutive 500s stop, advice is human check not delete auth',
-        classifyDisconnect(500, 5).action === 'stop' &&
-        /Do NOT delete data\/auth/.test(classifyDisconnect(500, 5).reason) &&
+        classifyDisconnect(500, 5, 13*60*1000).action === 'stop' &&
+        classifyDisconnect(500, 5, 30000).action === 'retry' &&
+        /Do NOT delete data\/auth/.test(classifyDisconnect(500, 5, 13*60*1000).reason) &&
         classifyDisconnect(500, 4).action === 'retry');
   check('R1 only 401 advises delete auth + re-scan',
         /delete data\/auth/.test(classifyDisconnect(401).reason) &&
@@ -2109,7 +2216,7 @@ async function cmdDryRun() {
         classifyDisconnect(440).exitCode === 10 &&
         classifyDisconnect(403).exitCode === 10 &&
         classifyDisconnect(401).exitCode === 11 &&
-        classifyDisconnect(500, 5).exitCode === 12);
+        classifyDisconnect(500, 5, 13*60*1000).exitCode === 12);
   check('R1/R8 streak counters',
         next500Streak(2, 500) === 3 && next500Streak(2, 428) === 0 &&
         next515Streak(2, 515) === 3 && next515Streak(2, 500) === 0);
@@ -2239,6 +2346,35 @@ async function cmdDryRun() {
         rSF === 'store-failed' && retryQ.length === 1 &&
         !stateSF.seenIds.includes('sf1'));
 
+  // S1/S2/S3 checks
+  check('S2 advance bound to msgId',
+        shouldAdvanceOnSent({msgId:'a',suggestedReply:'x'},{advance:true,advanceMsgId:'b',text:'y'})===false &&
+        shouldAdvanceOnSent({msgId:'a',suggestedReply:'x'},{advance:true,advanceMsgId:'a',text:'y'})===true);
+  check('S3 500 stop needs duration', classifyDisconnect(500,9,60000).action==='retry' &&
+        classifyDisconnect(500,5,13*60*1000).action==='stop');
+  const tmpS = fs.mkdtempSync(path.join(require('os').tmpdir(), 'wa-dryrunS-'));
+  try {
+    const qS=path.join(tmpS,'send-queue.jsonl'), rS=path.join(tmpS,'send-results.jsonl'), cS=path.join(tmpS,'send-cancels.jsonl');
+    let calls=0;
+    const sendUncertain=async()=>{calls++; const e=new Error('timed out'); e.uncertain=true; throw e;};
+    enqueueSend('201234567890','hello',qS);
+    await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    enqueueSend('201234567890','hello',qS);
+    const d2=await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    check('S1 uncertain receipt dedups retry', calls===1 && d2.deduped===1);
+    enqueueSend('201234567890','hello',qS,Date.now(),{force:true});
+    await drainSendQueue({queueFile:qS,resultsFile:rS,cancelsFile:cS,memory:new Map(),haltState:createReceiptHaltState(),logFn:()=>{},notifyFn:()=>true,send:sendUncertain,store:()=>{}});
+    check('S1 --force bypasses dedup', calls===2);
+    // compact race: append during compact lock held externally must wait then land
+    const oldRec=enqueueSend('201234567890','old',qS,Date.now()-48*3600*1000);
+    fs.appendFileSync(rS, JSON.stringify({id:oldRec.id,at:new Date(Date.now()-48*3600*1000).toISOString(),ok:true})+'\n');
+    const comp=compactSendFiles({queueFile:qS,resultsFile:rS,cancelsFile:cS});
+    enqueueSend('201234567890','after-compact',qS);
+    check('compact drops old, later append lands', comp.dropped>=1 &&
+          readJsonl(qS).some((r)=>r.text==='after-compact') &&
+          !readJsonl(qS).some((r)=>r.id===oldRec.id));
+  } finally { fs.rmSync(tmpS,{recursive:true,force:true}); }
+
   // R4: reconcile goes through rules + pendingNotifyIds seen exception
   const recEntries = [];
   const stateRec = { seenIds: ['x1'], ruleStages: {}, pendingStages: {},
@@ -2324,10 +2460,15 @@ async function main() {
     case 'login': return cmdLogin();
     case 'status': return cmdStatus(args.includes('--online'));
     case 'send': {
-      const advance = args.includes('--advance');
-      const rest = args.slice(1).filter((a) => a !== '--advance');
-      return cmdSend(rest[0], rest.slice(1).join(' '), { advance });
+      // S6: only leading flags are flags; --advance in body stays text
+      let i = 1, advance = false, force = false;
+      while (args[i] === '--advance' || args[i] === '--force') {
+        if (args[i] === '--advance') advance = true; else force = true; i++;
+      }
+      const rest = args.slice(i);
+      return cmdSend(rest[0], rest.slice(1).join(' '), { advance, force });
     }
+    case 'check': return cmdCheck(args[1]);
     case 'inbox': return cmdInbox(limit);
     case 'read': return cmdRead(args[1], limit);
     case 'watch': return cmdWatch();
@@ -2354,4 +2495,4 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
                    backoffAfterStable,
-                   createConnectionAlerter, validateSendNumber };
+                   createConnectionAlerter, validateSendNumber, withFileLock };

@@ -9,7 +9,8 @@ WhatsApp 命令行工具：登录、发信息、收信息、监控会话。
 ```bash
 wa login                     # 扫码登录（终端二维码 + data/qr.png），登录态持久化
 wa status [--online]         # 登录状态/账号/消息库与规则数；--online 真连一次验证
-wa send [--advance] <号码> <文本> # 经 watch 守护进程发消息（见下「单连接」），等回执
+wa send [--advance] [--force] <号码> <文本>
+wa check <号码>              # onWhatsApp 查号码是否注册（经守护进程，不发消息） # 经 watch 守护进程发消息（见下「单连接」），等回执
                                # --advance：成功后推进规则 pending 阶段（见下）
 wa send --cancel <队列id>    # 取消还没发出的排队消息
 wa inbox [--limit N]         # 最近落盘消息（全部会话，默认 20）

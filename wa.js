@@ -5,7 +5,7 @@
  * Commands:
  *   wa login                 QR login (terminal + PNG), persists session
  *   wa status [--online]     login state / account
- *   wa send [--advance] [--force] <number> <text>
+ *   wa send [--advance <msgId>] [--force] <number> <text>   (-- = literal text)
  *   wa check <number>        onWhatsApp lookup via daemon (no message sent)
  *                            enqueue a message; the running watch daemon
  *                            sends it and writes a receipt (see below).
@@ -104,6 +104,12 @@ const CHECK_RESULTS = path.join(DATA, 'check-results.jsonl');
 const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
+const LID_MAP_FILE = path.join(DATA, 'lid-map.json');
+// T3/T4/T6: lookup timeout + rate caps (env-tunable, 0 disables a cap)
+const LOOKUP_TIMEOUT_MS = parseInt(process.env.WA_LOOKUP_TIMEOUT_MS,10) || 10000;
+const CHECK_TTL_MS = parseInt(process.env.WA_CHECK_TTL_MS,10) || 2*60*1000;
+const CHECK_PER_HOUR = parseInt(process.env.WA_CHECK_PER_HOUR,10) || 60;
+const FIRST_CONTACT_PER_DAY = parseInt(process.env.WA_FIRST_CONTACT_PER_DAY,10) || 20;
 const SEND_TTL_MS = parseInt(process.env.WA_SEND_TTL_MS, 10) || 2 * 60 * 1000;
 const SEND_DEDUP_MS = parseInt(process.env.WA_SEND_DEDUP_MS, 10) || 2 * 60 * 1000;
 const RECEIPT_RETRY_MS = parseInt(process.env.WA_RECEIPT_RETRY_MS, 10) || 5000;
@@ -140,6 +146,102 @@ function normalizeNumber(raw) {
 }
 function jidOf(number) { return `${normalizeNumber(number)}@s.whatsapp.net`; }
 function numberOfJid(jid) { return String(jid || '').split('@')[0]; }
+const isLidJid = (jid) => String(jid||'').endsWith('@lid');
+// T1/T4: persistent number<->LID mapping cache. Shape:
+// { byNumber: {<phone>: <lidJid>}, byLid: {<lidDigits>: <phone>},
+//   checkedAt: {<phone>: iso} }  (checkedAt = last onWhatsApp query)
+function loadLidMap(file = LID_MAP_FILE) {
+  try { const m = JSON.parse(fs.readFileSync(file,'utf8'));
+    return { byNumber:m.byNumber||{}, byLid:m.byLid||{}, checkedAt:m.checkedAt||{} };
+  } catch(e){ return { byNumber:{}, byLid:{}, checkedAt:{} }; }
+}
+function saveLidMap(map, file = LID_MAP_FILE) {
+  ensureData();
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(map), { mode:0o600 });
+  fs.renameSync(tmp, file);
+}
+function rememberMapping(map, number, lidJid) {
+  const n = normalizeNumber(number);
+  if (!n || !isLidJid(lidJid)) return false;
+  const lid = numberOfJid(lidJid);
+  if (map.byNumber[n] === lidJid && map.byLid[lid] === n) return false;
+  map.byNumber[n] = lidJid; map.byLid[lid] = n; return true;
+}
+/** T1: resolve an incoming message to a phone number. @lid senders
+ *  carry key.senderPn (Baileys decode); fall back to the mapping
+ *  cache, else the LID digits with unresolved=true. Learns mappings. */
+function resolveIncoming(msg, map) {
+  const key = (msg && msg.key) || {};
+  const jid = key.remoteJid || '';
+  if (!isLidJid(jid)) return { number: numberOfJid(jid), lid: null, unresolved:false };
+  const lid = numberOfJid(jid);
+  const pn = key.senderPn || key.remoteJidAlt || key.participantPn || '';
+  let number = pn && !isLidJid(pn) ? normalizeNumber(numberOfJid(pn)) : '';
+  let learned = false;
+  if (number) learned = rememberMapping(map, number, jid);
+  else if (map.byLid[lid]) number = map.byLid[lid];
+  return { number: number || lid, lid, unresolved: !number, learned };
+}
+/** T5: only a definite exists=false is "not on WhatsApp"; empty /
+ *  undefined / malformed results are 'unknown' (throttle/transient). */
+function interpretOnWhatsApp(res) {
+  if (!Array.isArray(res) || !res.length) return { status:'unknown', hit:null };
+  const hit = res.find((r)=>r && r.exists);
+  if (hit) return { status:'exists', hit };
+  if (res.some((r)=>r && r.exists === false)) return { status:'not_on_whatsapp', hit:null };
+  return { status:'unknown', hit:null };
+}
+/** T3: bounded onWhatsApp query; timeout is NOT uncertain (no send). */
+async function lookupOnWhatsApp(sock, jid, timeoutMs = LOOKUP_TIMEOUT_MS) {
+  let timer;
+  try {
+    return await Promise.race([
+      sock.onWhatsApp(jid),
+      new Promise((_,reject)=>{ timer=setTimeout(()=>{
+        const e=new Error(`onWhatsApp lookup timed out after ${timeoutMs}ms (query only, nothing sent; retry)`);
+        e.code='lookup_timeout'; reject(e); }, timeoutMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+/** T4: sliding-window rate limiter (pure, testable). */
+function createRateLimiter(limit, windowMs) {
+  const hits = [];
+  return {
+    allow(now = Date.now()) {
+      if (!limit) return true;
+      while (hits.length && now - hits[0] >= windowMs) hits.shift();
+      return hits.length < limit;
+    },
+    record(now = Date.now()) { hits.push(now); },
+    count(now = Date.now()) {
+      while (hits.length && now - hits[0] >= windowMs) hits.shift();
+      return hits.length;
+    },
+  };
+}
+/** T7: parse `wa send` args. Leading flags only; --advance REQUIRES
+ *  an explicit msgId (T2); a trailing --advance/--force in the body
+ *  is an error (use -- to send it literally). */
+function parseSendArgs(args) {
+  let i = 1, advanceMsgId = null, force = false;
+  while (args[i] === '--advance' || args[i] === '--force') {
+    if (args[i] === '--force') { force = true; i++; continue; }
+    const id = args[i+1];
+    if (!id || id.startsWith('--')) throw new Error(
+      '--advance requires an explicit <msgId> (the pending proposal you saw); ' +
+      'usage: wa send --advance <msgId> <number> <text>');
+    advanceMsgId = id; i += 2;
+  }
+  let rest = args.slice(i);
+  if (rest[1] === '--') rest = [rest[0], ...rest.slice(2)]; // literal body
+  else if (rest.length > 1 && (rest[rest.length-1] === '--advance' ||
+           rest[rest.length-1] === '--force')) throw new Error(
+    `trailing ${rest[rest.length-1]} would be sent as literal text; ` +
+    'flags go before the number, or use -- before the text to send it literally');
+  return { number: rest[0], text: rest.slice(1).join(' '),
+           advanceMsgId, force };
+}
 
 // ---------- JSONL helpers ----------
 function withFileLock(lockFile, fn) {
@@ -336,7 +438,7 @@ function retryPendingNotifications({ queueFile = NOTIFY_QUEUE,
  * are left to the flush to avoid duplicates. At most `maxResent`
  * most-recent candidates per run.
  */
-function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
+function reconcileNotifications({ stored, seenIds, notifications, notifyFn, lidMap = null,
                                   now = Date.now(), windowMs = RECONCILE_WINDOW_MS,
                                   rules = [], state = null, saveStateFn = null,
                                   pendingNotifyIds = [], skipIds = new Set(),
@@ -356,9 +458,15 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
   let resent = 0;
   candidates.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)); // S5 oldest first
   const newestByRule = {};
-  for (const m of candidates) { const r=ruleForNumber(rules,m.number); if(r) newestByRule[r.name]=m.id; }
+  const numOf = (m) => { // T1: old stored @lid rows resolve via cache
+    if (lidMap && m.jid && isLidJid(m.jid) && lidMap.byLid[numberOfJid(m.jid)])
+      return lidMap.byLid[numberOfJid(m.jid)];
+    if (lidMap && m.lid && lidMap.byLid[m.lid]) return lidMap.byLid[m.lid];
+    return m.number; };
+  for (const m of candidates) { const r=ruleForNumber(rules,numOf(m)); if(r) newestByRule[r.name]=m.id; }
   for (const m of candidates.slice(-maxResent)) {
-    const rule = ruleForNumber(rules, m.number);
+    const mNumber = numOf(m);
+    const rule = ruleForNumber(rules, mNumber);
     let entry;
     if (rule) {
       const stage = (state && state.ruleStages[rule.name]) ||
@@ -366,7 +474,7 @@ function reconcileNotifications({ stored, seenIds, notifications, notifyFn,
       let d; try { d = decide(rule, stage, m.text); }
       catch(e){ d={next:stage,suggestedReply:null,errors:[`decide failed: ${e.message}`],note:'decide error'}; } // S5
       entry = { type: 'rule_message', at: m.at, reconciled: true,
-                msgId: m.id, number: m.number, text: m.text || '(非文本)',
+                msgId: m.id, number: mNumber, text: m.text || '(非文本)',
                 rule: rule.name, stage, proposedNextStage: d.next,
                 nextStage: d.next, stageAdvanced: false,
                 note: `reconciliation补发（原消息时间见 at）: ${d.note}`,
@@ -569,8 +677,10 @@ function confirmPendingStage(state, rule, expectedMsgId = null) {
  */
 function shouldAdvanceOnSent(pending, rec) {
   if (!pending || !rec) return false;
-  if (rec.advanceMsgId && pending.msgId !== rec.advanceMsgId) return false; // S2
-  if (rec.advance === true) return true;
+  // T2: --advance is bound to the exact msgId the agent saw; a newer
+  // pending proposal is never advanced unseen.
+  if (rec.advanceMsgId) return pending.msgId === rec.advanceMsgId;
+  if (rec.advance === true) return false; // legacy unbound: never advance
   return !!pending.suggestedReply && rec.text === pending.suggestedReply;
 }
 /** Reset a rule's stage (default: its initialStage), clearing pending (N6). */
@@ -828,12 +938,17 @@ function ruleForNumber(rules, number) {
 async function handleIncoming(msg, deps) {
   const jid = msg.key.remoteJid || '';
   const id = msg.key.id;
-  const number = numberOfJid(jid);
+  // T1: @lid inbound resolves to the phone number (senderPn / cache)
+  const lidMap = deps.lidMap || loadLidMap();
+  const resolved = resolveIncoming(msg, lidMap);
+  const number = resolved.number;
+  if (resolved.learned && deps.saveLidMap) { try{deps.saveLidMap(lidMap);}catch(e){} }
+  else if (resolved.learned) { try{saveLidMap(lidMap);}catch(e){} }
   const text = textOf(msg);
   if (deps.state.seenIds.includes(id)) return 'duplicate';
   if (!deps.storedIds || !deps.storedIds.has(id)) {
     try {
-      deps.store({ id, jid, number, fromMe: !!msg.key.fromMe, at: ts(), text });
+      deps.store({ id, jid, number, ...(resolved.lid?{lid:resolved.lid}:{}), fromMe: !!msg.key.fromMe, at: ts(), text });
     } catch (e) {
       // R3: store itself failed (disk full): reconciliation cannot
       // find a message that never landed, so keep the raw message in
@@ -870,8 +985,11 @@ async function handleIncoming(msg, deps) {
   const rule = ruleForNumber(deps.rules, number);
   if (!rule) {
     const ok = deps.notify({ type: 'message', msgId: id, number,
+                             ...(resolved.lid?{lid:resolved.lid}:{}),
                              text: text || '(non-text)', rule: null,
-                             note: '无规则匹配，仅落盘，转告用户' });
+                             note: resolved.unresolved
+                               ? '无规则匹配，仅落盘，转告用户（发送者为未映射 LID，号码未知）'
+                               : '无规则匹配，仅落盘，转告用户' });
     if (!ok) return 'notify-failed'; // stay unseen; reconcile补发
     markSeen(ok);
     return 'notified';
@@ -879,6 +997,7 @@ async function handleIncoming(msg, deps) {
   const stage = deps.state.ruleStages[rule.name] || rule.initialStage || 'confirm';
   const d = decide(rule, stage, text);
   const entry = { type: 'rule_message', msgId: id, number,
+                  ...(resolved.lid?{lid:resolved.lid}:{}),
                   text: text || '(非文本)', rule: rule.name, stage,
                   proposedNextStage: d.next, nextStage: d.next,
                   stageAdvanced: false, note: d.note,
@@ -947,8 +1066,7 @@ function enqueueSend(number, text, queueFile = SEND_QUEUE, now = Date.now(),
   const rec = { id: crypto.randomUUID(), at: new Date(now).toISOString(),
                 expiresAt: new Date(now + SEND_TTL_MS).toISOString(),
                 number: validateSendNumber(number), text };
-  if (opts.advance) rec.advance = true;
-  if (opts.advanceMsgId) rec.advanceMsgId = opts.advanceMsgId; // S2
+  if (opts.advanceMsgId) { rec.advance = true; rec.advanceMsgId = opts.advanceMsgId; } // T2 bound
   if (opts.force) rec.force = true; // S1
   appendJsonl(queueFile, rec);
   return rec;
@@ -1108,7 +1226,10 @@ async function drainSendQueue({ queueFile = SEND_QUEUE, resultsFile = SEND_RESUL
     const jid = jidOf(rec.number);
     let messageId;
     try {
-      messageId = await send(jid, rec.text);
+      // T3: sender re-checks this after any lookup, before sending
+      messageId = await send(jid, rec.text, { isCancelled: () =>
+        Date.now() > expiresAt ||
+        readJsonl(cancelsFile).some((r)=>r.id===rec.id) });
     } catch (e) {
       const receipt = { id: rec.id, at: ts(), ok: false,
                         number: rec.number, error: e.message,
@@ -1474,7 +1595,7 @@ async function cmdSend(number, text, opts = {}) {
     return;
   }
   if (!number || !text) {
-    console.error('usage: wa send [--advance] <number> <text>');
+    console.error('usage: wa send [--advance <msgId>] [--force] <number> <text>');
     process.exit(2);
   }
   try { validateSendNumber(number); } catch (e) {
@@ -1487,14 +1608,24 @@ async function cmdSend(number, text, opts = {}) {
     console.error('a second socket on the same session would kick the daemon and may lose messages.)');
     process.exit(3);
   }
-  let advanceMsgId = null;
-  if (opts.advance) { // S2: bind to proposal seen at enqueue time
+  // T2: --advance must name the pending proposal msgId the agent saw;
+  // no pending / mismatched msgId refuses enqueue (nothing sent).
+  const advanceMsgId = opts.advanceMsgId || null;
+  if (advanceMsgId) {
     const rule = ruleForNumber(loadRules(), number);
     const pending = rule && (loadState().pendingStages || {})[rule.name];
-    advanceMsgId = pending ? pending.msgId : null;
+    if (!pending) {
+      console.error(`--advance ${advanceMsgId}: no pending proposal for ${number}; refusing to enqueue`);
+      process.exit(2);
+    }
+    if (pending.msgId !== advanceMsgId) {
+      console.error(`--advance ${advanceMsgId}: pending proposal is ${pending.msgId} ` +
+        '(a newer message arrived); re-read it before advancing. Refusing to enqueue.');
+      process.exit(2);
+    }
   }
   const rec = enqueueSend(number, text, SEND_QUEUE, Date.now(),
-                          { advance: !!opts.advance, advanceMsgId, force: !!opts.force });
+                          { advanceMsgId, force: !!opts.force });
   console.log(`queued send ${rec.id} to ${rec.number} via watch daemon (pid ${pid}), waiting for receipt...`);
   const timeoutMs = parseInt(process.env.WA_SEND_TIMEOUT_MS, 10) || 60000;
   const result = await waitSendResult(rec.id, { timeoutMs });
@@ -1524,7 +1655,8 @@ async function cmdCheck(number) {
   const result = await waitSendResult(rec.id, { resultsFile: CHECK_RESULTS, timeoutMs: 30000 });
   if (!result) { console.error('no check result within 30s'); process.exit(4); }
   console.log(JSON.stringify(result));
-  process.exit(result.exists ? 0 : 1);
+  // T5/T6: exists=0, definite not-on-WhatsApp=1, unknown/error=5
+  process.exit(result.exists ? 0 : (result.exists === false ? 1 : 5));
 }
 function printMessages(list) {
   if (!list.length) { console.log('(no stored messages)'); return; }
@@ -1535,7 +1667,12 @@ function printMessages(list) {
 function cmdInbox(limit) { printMessages(readStore().slice(-limit)); }
 function cmdRead(number, limit) {
   const n = normalizeNumber(number);
-  printMessages(readStore().filter((m) => m.number === n).slice(-limit));
+  const map = loadLidMap(); // T1: phone <-> LID both find the thread
+  const phone = map.byLid[n] || n;
+  const lid = map.byNumber[phone] ? numberOfJid(map.byNumber[phone]) : null;
+  printMessages(readStore().filter((m) =>
+    m.number === phone || m.number === n ||
+    (lid && (m.lid === lid || m.number === lid))).slice(-limit));
 }
 
 function cmdRules(sub, arg, arg2) {
@@ -1560,10 +1697,14 @@ function cmdRules(sub, arg, arg2) {
     }
     const state = loadState();
     if (sub === 'confirm') {
-      const stage = confirmPendingStage(state, rule, arg2 || null); // S2 optional msgId
+      const pending0 = (state.pendingStages || {})[rule.name];
+      const stage = confirmPendingStage(state, rule, arg2 || null); // T2 msgId-bound
       if (!stage) {
-        console.log(`rule ${rule.name}: no pending proposed stage to confirm ` +
-                    `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
+        console.log(pending0 && arg2 && pending0.msgId !== arg2
+          ? `rule ${rule.name}: pending proposal is ${pending0.msgId}, not ${arg2}; NOT advanced (re-read first)`
+          : `rule ${rule.name}: no pending proposed stage to confirm ` +
+            `(current: ${state.ruleStages[rule.name] || rule.initialStage})`);
+        if (pending0 && arg2 && pending0.msgId !== arg2) process.exit(2);
         return;
       }
       saveState(state);
@@ -1592,6 +1733,22 @@ function cmdRules(sub, arg, arg2) {
   }
   const errors = validateRules(rules);
   for (const e of errors) console.log(`RULE ERROR: ${e}`);
+}
+
+/** T6: drop check queue/results older than maxAgeMs. */
+function compactCheckFiles({ queueFile = CHECK_QUEUE, resultsFile = CHECK_RESULTS,
+                             maxAgeMs = 24*60*60*1000, now = Date.now() } = {}) {
+  let dropped = 0;
+  for (const file of [queueFile, resultsFile]) {
+    const rows = readJsonl(file);
+    const keep = rows.filter((r)=> now - (Date.parse(r.at)||now) <= maxAgeMs);
+    if (keep.length !== rows.length) {
+      dropped += rows.length - keep.length;
+      fs.writeFileSync(file, keep.map((r)=>JSON.stringify(r)).join('\n') +
+        (keep.length ? '\n' : ''), { mode:0o600 });
+    }
+  }
+  return { dropped };
 }
 
 async function cmdWatch() {
@@ -1646,6 +1803,15 @@ async function cmdWatch() {
   }
 
   const incomingRetryQueue = []; // R3: store-failed raw messages
+  const lidMap = loadLidMap(); // T1/T4 mapping+lookup cache
+  const persistLidMap = () => { try { saveLidMap(lidMap); }
+    catch(e){ log(`lid-map save failed: ${e.message}`); } };
+  // Seed cache from stored @lid rows that already resolved + sent rows
+  for (const m of stored) if (m.lid && m.number && m.number !== m.lid)
+    rememberMapping(lidMap, m.number, m.lid + '@lid');
+  const checkLimiter = createRateLimiter(CHECK_PER_HOUR, 60*60*1000); // T4
+  const firstContactLimiter = createRateLimiter(FIRST_CONTACT_PER_DAY, 24*60*60*1000);
+  const knownNumbers = new Set(stored.map((m)=>m.number).filter(Boolean));
   let currentSock = null;
   let connected = false;
   let lastConnectedAt = null;
@@ -1664,7 +1830,7 @@ async function cmdWatch() {
       stored: readStore(), seenIds: state.seenIds,
       notifications: readJsonl(NOTIFY_QUEUE), notifyFn: notify,
       rules, state, saveStateFn: () => saveState(state),
-      pendingNotifyIds: state.pendingNotifyIds,
+      pendingNotifyIds: state.pendingNotifyIds, lidMap,
       skipIds: pendingNotifyMsgIds() });
     if (resent) log(`${label} reconciliation re-notified ${resent} message(s)`);
     return resent;
@@ -1703,6 +1869,7 @@ async function cmdWatch() {
           await handleIncoming(msg, {
             rules, state, storedIds, store: storeMessage, notify, log,
             saveState: () => saveState(state), send: sendViaSock,
+            lidMap, saveLidMap: persistLidMap,
             retryQueue: incomingRetryQueue });
         } catch (e) {
           log(`incoming retry failed: ${e.message}`);
@@ -1720,21 +1887,47 @@ async function cmdWatch() {
       log(`send file compaction failed: ${e.message}`); }
   }, 60 * 60 * 1000);
 
-  const sendViaSock = async (jid, text) => {
+  const sendViaSock = async (jid, text, opts = {}) => {
     if (!currentSock || !connected) throw new Error('WhatsApp not connected');
-    // First-contact fix: resolve via onWhatsApp (returns exists + jid/lid).
-    // Sending blind to a PN jid gets server 400 bad-request for numbers
-    // WhatsApp now addresses by LID / not registered.
+    // First-contact: resolve via onWhatsApp (exists + jid/lid); blind
+    // PN-jid sends get server 400 for LID-addressed numbers.
+    // T4: cached mapping skips the query; T3: 10s lookup timeout and
+    // cancel/TTL re-check before the actual send; T5: unknown != absent.
     let targetJid = jid;
-    if (jid.endsWith('@s.whatsapp.net') && currentSock.onWhatsApp) {
+    const number = numberOfJid(jid);
+    if (jid.endsWith('@s.whatsapp.net') && lidMap.byNumber[number]) {
+      targetJid = lidMap.byNumber[number]; // T4 cache hit, no query
+    } else if (jid.endsWith('@s.whatsapp.net') && currentSock.onWhatsApp) {
+      const firstContact = !knownNumbers.has(number);
+      if (firstContact && !firstContactLimiter.allow()) {
+        const err = new Error(`first-contact rate limit (${FIRST_CONTACT_PER_DAY}/day) reached; not sent`);
+        err.code = 'rate_limited'; throw err;
+      }
       let res;
-      try { res = await currentSock.onWhatsApp(jid); }
-      catch (e) { const err=new Error(`onWhatsApp lookup failed: ${e.message}`); err.code='lookup_failed'; throw err; }
-      const hit = Array.isArray(res) ? res.find((r)=>r && r.exists) : null;
-      if (!hit) { const err=new Error(`number ${numberOfJid(jid)} is not on WhatsApp (onWhatsApp exists=false)`); err.code='not_on_whatsapp'; throw err; }
+      try { res = await lookupOnWhatsApp(currentSock, jid); }
+      catch (e) { if (!e.code) e.code='lookup_failed'; throw e; }
+      lidMap.checkedAt[number] = ts(); persistLidMap();
+      const { status, hit } = interpretOnWhatsApp(res);
+      if (status === 'not_on_whatsapp') {
+        const err=new Error(`number ${number} is not on WhatsApp (onWhatsApp exists=false)`);
+        err.code='not_on_whatsapp'; throw err;
+      }
+      if (status === 'unknown') {
+        const err=new Error(`onWhatsApp lookup for ${number} returned no result ` +
+          '(throttled/transient, NOT proof of no account); not sent, retry later');
+        err.code='lookup_unknown'; throw err;
+      }
       targetJid = hit.lid || hit.jid || jid;
-      log(`onWhatsApp ${numberOfJid(jid)} exists, sending to ${targetJid}`);
+      if (hit.lid && rememberMapping(lidMap, number, hit.lid)) persistLidMap();
+      if (firstContact) firstContactLimiter.record();
+      log(`onWhatsApp ${number} exists, sending to ${targetJid}`);
     }
+    // T3: a cancel/TTL expiry during lookup must stop the send.
+    if (opts.isCancelled && opts.isCancelled()) {
+      const err = new Error('cancelled/expired during lookup; not sent');
+      err.code = 'cancelled'; throw err;
+    }
+    knownNumbers.add(number);
     // R7: a hung sendMessage must not wedge drain forever. Timeout
     // does not cancel the underlying send - it may still land, so
     // the error says so and dedup guards an immediate identical retry.
@@ -1767,7 +1960,14 @@ async function cmdWatch() {
     reloadState(state);
     const pending = (state.pendingStages || {})[rule.name];
     if (!shouldAdvanceOnSent(pending, rec)) {
-      if (pending) {
+      if (rec.advanceMsgId) { // T2: mismatch is loud, never silent
+        log(`rule ${rule.name}: --advance ${rec.advanceMsgId} did NOT advance ` +
+            `(pending=${pending ? pending.msgId : 'none'})`);
+        notify({ type:'advance_mismatch', number: rec.number, rule: rule.name,
+                 msgId: rec.advanceMsgId,
+                 text:`规则 ${rule.name} 推进未生效：--advance ${rec.advanceMsgId} 与当前 pending ` +
+                      `${pending ? pending.msgId : '(无)'} 不一致，阶段未推进` });
+      } else if (pending) {
         log(`rule ${rule.name}: send succeeded but stage NOT advanced ` +
             '(not --advance and text != suggestedReply; use wa rules confirm)');
       }
@@ -1797,20 +1997,62 @@ async function cmdWatch() {
     } finally { draining = false; }
   };
   setInterval(drain, 1000);
+  let checking = false; // T6: no re-entry while a query is outstanding
+  const checkAttempts = new Map();
   const drainChecks = async () => {
-    if (!currentSock || !connected) return;
-    const done = new Set(readJsonl(CHECK_RESULTS).map((r)=>r.id));
-    for (const rec of readJsonl(CHECK_QUEUE)) {
-      if (done.has(rec.id)) continue;
-      let out;
-      try {
-        const res = await currentSock.onWhatsApp(jidOf(rec.number));
-        const hit = Array.isArray(res) ? res[0] : null;
-        out = { id: rec.id, at: ts(), number: rec.number, exists: !!(hit && hit.exists),
-                jid: hit ? hit.jid : null, lid: hit ? (hit.lid||null) : null };
-      } catch (e) { out = { id: rec.id, at: ts(), number: rec.number, exists: null, error: e.message }; }
-      try { appendJsonl(CHECK_RESULTS, out); } catch(e){ log(`check result write failed: ${e.message}`); }
-    }
+    if (!currentSock || !connected || checking) return;
+    checking = true;
+    try {
+      const done = new Set(readJsonl(CHECK_RESULTS).map((r)=>r.id));
+      for (const rec of readJsonl(CHECK_QUEUE)) {
+        if (done.has(rec.id)) continue;
+        const queuedAt = Date.parse(rec.at) || Date.now();
+        let out;
+        if (Date.now() - queuedAt > CHECK_TTL_MS) { // T6 TTL
+          out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                  error:'check expired in queue (TTL), not queried' };
+        } else if (lidMap.byNumber[rec.number]) { // T4 cache, no query
+          out = { id:rec.id, at:ts(), number:rec.number, exists:true,
+                  jid:jidOf(rec.number), lid:lidMap.byNumber[rec.number],
+                  cached:true };
+        } else if (!checkLimiter.allow()) { // T4 rate cap
+          out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                  error:`wa check rate limit (${CHECK_PER_HOUR}/hour) reached; retry later` };
+        } else {
+          checkLimiter.record();
+          try {
+            const res = await lookupOnWhatsApp(currentSock, jidOf(rec.number));
+            lidMap.checkedAt[rec.number] = ts(); persistLidMap();
+            const { status, hit } = interpretOnWhatsApp(res); // T5
+            if (status === 'exists') {
+              if (hit.lid && rememberMapping(lidMap, rec.number, hit.lid)) persistLidMap();
+              out = { id:rec.id, at:ts(), number:rec.number, exists:true,
+                      jid:hit.jid||jidOf(rec.number), lid:hit.lid||null };
+            } else if (status === 'not_on_whatsapp') {
+              out = { id:rec.id, at:ts(), number:rec.number, exists:false,
+                      jid:jidOf(rec.number), lid:null };
+            } else {
+              out = { id:rec.id, at:ts(), number:rec.number, exists:null,
+                      error:'lookup returned no result (throttled/transient); retry later' };
+            }
+          } catch (e) {
+            out = { id:rec.id, at:ts(), number:rec.number, exists:null, error:e.message };
+          }
+        }
+        try { appendJsonl(CHECK_RESULTS, out); checkAttempts.delete(rec.id); }
+        catch(e){ // T6: bounded retry, then give up loudly
+          const n = (checkAttempts.get(rec.id)||0) + 1;
+          checkAttempts.set(rec.id, n);
+          log(`check result write failed (${n}/5): ${e.message}`);
+          if (n >= 5) { checkAttempts.delete(rec.id);
+            notify({ type:'daemon_error',
+                     text:`wa check 结果写失败 5 次已放弃（id=${rec.id}）：${e.message}` }); }
+          break;
+        }
+      }
+      // T6: prune queue/results older than a day
+      try { compactCheckFiles({}); } catch(e){ log(`check compaction failed: ${e.message}`); }
+    } finally { checking = false; }
   };
   setInterval(()=>{ drainChecks().catch((e)=>log(`check drain error: ${e.message}`)); }, 1000);
 
@@ -1839,6 +2081,7 @@ async function cmdWatch() {
             store: storeMessage, notify, log,
             saveState: () => saveState(state),
             send: sendViaSock, retryQueue: incomingRetryQueue,
+            lidMap, saveLidMap: persistLidMap,
           });
         } catch (e) {
           log(`message handling error: ${e.stack || e.message}`);
@@ -2276,8 +2519,10 @@ async function cmdDryRun() {
         !shouldAdvanceOnSent(pend1, { text: 'Please wait' }));
   check('R5 exact suggestedReply send advances',
         shouldAdvanceOnSent(pend1, { text: pend1.suggestedReply }));
-  check('R5 --advance send advances',
-        shouldAdvanceOnSent(pend1, { text: 'anything', advance: true }));
+  check('T2 --advance <msgId> matching pending advances',
+        shouldAdvanceOnSent(pend1, { text: 'anything', advanceMsgId: pend1.msgId }));
+  check('T2 unbound legacy --advance never advances',
+        !shouldAdvanceOnSent(pend1, { text: 'anything', advance: true }));
   await handleIncoming(mkMsg('r5b', 'Hello my friend'), depsR5); // default, next=stage
   check('R5 newer default message clears stale pending',
         !stateR5.pendingStages[rule.name]);
@@ -2411,6 +2656,71 @@ async function cmdDryRun() {
   check('R8 decide survives wrong field types, no auto-reply',
         typeD.reply === null && typeD.errors.length >= 1);
 
+  
+  console.log('\n-- T1-T7: LID inbound, bound advance, lookup, rate, parse --');
+  { // T1 senderPn resolution + cache learning + rule match by phone
+    const map = { byNumber:{}, byLid:{}, checkedAt:{} };
+    const lidMsg = { key:{ id:'t1a', remoteJid:'999888777@lid', fromMe:false,
+                           senderPn:'201234567890@s.whatsapp.net' },
+                     message:{ conversation: cases[0][1] } };
+    const r1 = resolveIncoming(lidMsg, map);
+    check('T1 @lid + senderPn resolves to phone', r1.number==='201234567890' && r1.lid==='999888777');
+    check('T1 mapping learned both ways',
+          map.byNumber['201234567890']==='999888777@lid' && map.byLid['999888777']==='201234567890');
+    const r2 = resolveIncoming({ key:{ id:'t1b', remoteJid:'999888777@lid' } }, map);
+    check('T1 cached LID resolves without senderPn', r2.number==='201234567890');
+    const r3 = resolveIncoming({ key:{ id:'t1c', remoteJid:'111222333@lid' } }, map);
+    check('T1 unknown LID unresolved, digits kept', r3.unresolved && r3.number==='111222333');
+    const stT = { seenIds:[], ruleStages:{}, pendingStages:{}, history:[] };
+    let entryT=null, storedT=null;
+    await handleIncoming(lidMsg, { ...deps1, state:stT, storedIds:new Set(),
+      lidMap:map, saveLidMap:()=>{}, store:(r)=>{storedT=r;},
+      notify:(e)=>{entryT=e; return true;} });
+    check('T1 rule matches resolved phone, store+notify carry phone+lid',
+          entryT && entryT.rule===rule.name && entryT.number==='201234567890' &&
+          entryT.lid==='999888777' && storedT.number==='201234567890');
+  }
+  check('T5 empty lookup is unknown, not absent',
+        interpretOnWhatsApp([]).status==='unknown' &&
+        interpretOnWhatsApp(undefined).status==='unknown');
+  check('T5 definite exists=false is not_on_whatsapp',
+        interpretOnWhatsApp([{exists:false,jid:'x'}]).status==='not_on_whatsapp');
+  check('T5 exists hit wins',
+        interpretOnWhatsApp([{exists:true,lid:'1@lid'}]).status==='exists');
+  { let threw=null;
+    try { await lookupOnWhatsApp({ onWhatsApp:()=>new Promise(()=>{}) }, 'x', 30); }
+    catch(e){ threw=e; }
+    check('T3 lookup timeout bounded, code lookup_timeout',
+          !!threw && threw.code==='lookup_timeout' && !threw.uncertain);
+  }
+  { const lim = createRateLimiter(2, 1000);
+    lim.record(0); lim.record(100);
+    check('T4 rate limiter caps then recovers',
+          !lim.allow(200) && lim.allow(1200));
+  }
+  { const a = parseSendArgs(['send','--advance','m123','201234567890','hi there']);
+    check('T2 parse --advance <msgId>', a.advanceMsgId==='m123' && a.text==='hi there');
+    let e1=null; try{ parseSendArgs(['send','--advance','201234567890','hi']); }catch(e){e1=e;}
+    // note: 201234567890 is consumed as msgId, then no text -> cmdSend usage;
+    // explicit missing-id form must throw:
+    let e2=null; try{ parseSendArgs(['send','--advance']); }catch(e){e2=e;}
+    check('T2 --advance without msgId throws', !!e2);
+    let e3=null; try{ parseSendArgs(['send','201234567890','hello','--advance']); }catch(e){e3=e;}
+    check('T7 trailing --advance in body throws', !!e3);
+    const lit = parseSendArgs(['send','201234567890','--','hello','--advance']);
+    check('T7 -- sends trailing flag literally', lit.text==='hello --advance');
+  }
+  { const tmpT = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunT-'));
+    try {
+      const q=path.join(tmpT,'cq.jsonl'), r=path.join(tmpT,'cr.jsonl');
+      fs.writeFileSync(q, JSON.stringify({id:'old',at:new Date(Date.now()-9e7).toISOString()})+'\n'+
+                          JSON.stringify({id:'new',at:ts()})+'\n');
+      const c = compactCheckFiles({queueFile:q, resultsFile:r});
+      check('T6 check files compacted', c.dropped===1 &&
+            fs.readFileSync(q,'utf8').includes('new'));
+    } finally { fs.rmSync(tmpT,{recursive:true,force:true}); }
+  }
+
   console.log(failures ? `\nDry-run FAILED: ${failures} check(s)` : '\nDry-run OK: all checks passed. No login, no real message sent.');
   if (failures) process.exit(1);
 }
@@ -2422,20 +2732,21 @@ Usage:
   wa login                     QR login (terminal + data/qr.png), persists session
                                (refused while watch is running)
   wa status [--online]         login state / account / store+rules count / watch pid
-  wa send [--advance] <number> <text>
+  wa send [--advance <msgId>] [--force] [--] <number> <text>
                                queue a message for the watch daemon to send
                                (watch must be running; waits for its receipt;
                                2-min TTL, timeout cancels, duplicates deduped;
-                               --advance advances the rule pending stage on
-                               success - otherwise only sending the exact
-                               suggestedReply does, see wa rules confirm)
+                               --advance <msgId> advances that exact pending
+                               proposal on success - otherwise only sending
+                               the exact suggestedReply does)
   wa send --cancel <queue-id>  cancel a queued send before the daemon sends it
   wa inbox [--limit N]         recent stored messages (default 20)
   wa read <number> [--limit N] stored messages with one number
   wa watch                     daemon: store + notify all, send queued messages,
                                auto-reply only for rules with autoReply:true
   wa rules [list|init]         list rules (+stage/pending) / init from example
-  wa rules confirm <name>      advance a rule to its pending proposed stage
+  wa rules confirm <name> [msgId]  advance pending stage (msgId-bound if given)
+  wa check <number>            onWhatsApp lookup via daemon (exit 0 exists / 1 not / 5 unknown)
   wa rules reset <name> [stage] reset a rule's stage (default: initialStage)
   wa dry-run                   self-test (no login, no real send)
   wa --help                    this help
@@ -2460,13 +2771,11 @@ async function main() {
     case 'login': return cmdLogin();
     case 'status': return cmdStatus(args.includes('--online'));
     case 'send': {
-      // S6: only leading flags are flags; --advance in body stays text
-      let i = 1, advance = false, force = false;
-      while (args[i] === '--advance' || args[i] === '--force') {
-        if (args[i] === '--advance') advance = true; else force = true; i++;
-      }
-      const rest = args.slice(i);
-      return cmdSend(rest[0], rest.slice(1).join(' '), { advance, force });
+      let parsed;
+      try { parsed = parseSendArgs(args); } // T2/T7
+      catch (e) { console.error(e.message); process.exit(2); }
+      return cmdSend(parsed.number, parsed.text,
+                     { advanceMsgId: parsed.advanceMsgId, force: parsed.force });
     }
     case 'check': return cmdCheck(args[1]);
     case 'inbox': return cmdInbox(limit);
@@ -2495,4 +2804,7 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
                    backoffAfterStable,
-                   createConnectionAlerter, validateSendNumber, withFileLock };
+                   createConnectionAlerter, validateSendNumber, withFileLock,
+                   resolveIncoming, rememberMapping, loadLidMap, saveLidMap,
+                   interpretOnWhatsApp, lookupOnWhatsApp, createRateLimiter,
+                   parseSendArgs, compactCheckFiles, isLidJid };

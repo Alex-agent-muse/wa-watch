@@ -9,9 +9,12 @@ WhatsApp 命令行工具：登录、发信息、收信息、监控会话。
 ```bash
 wa login                     # 扫码登录（终端二维码 + data/qr.png），登录态持久化
 wa status [--online]         # 登录状态/账号/消息库与规则数；--online 真连一次验证
-wa send [--advance] [--force] <号码> <文本>
-wa check <号码>              # onWhatsApp 查号码是否注册（经守护进程，不发消息） # 经 watch 守护进程发消息（见下「单连接」），等回执
-                               # --advance：成功后推进规则 pending 阶段（见下）
+wa send [--advance <msgId>] [--force] [--] <号码> <文本>  # 经守护进程发，等回执
+                               # --advance 必须带你看过的 pending 提议 msgId，
+                               # 无 pending/不一致拒绝入队；正文末尾的
+                               # --advance/--force 会报错，要原样发用 -- 分隔
+wa check <号码>              # onWhatsApp 查注册（经守护进程，不发消息；
+                               # 退出码 0 存在/1 明确不存在/5 查询无结果）
 wa send --cancel <队列id>    # 取消还没发出的排队消息
 wa inbox [--limit N]         # 最近落盘消息（全部会话，默认 20）
 wa read <号码> [--limit N]   # 与某号码的落盘消息
@@ -87,9 +90,10 @@ transition 有非空 `reply`，才会自动回复。没写 `autoReply`（或为 
 
 默认就是 notify-only：规则只给阶段判断与建议文案，不自动回复；
 agent 被 hook 唤醒后判断再手动回复。**notify-only 不自动推进阶段**：
-通知里给 `proposedNextStage`，推进必须显式——`wa send --advance`
-回执成功、或发送与 `suggestedReply` 完全一致的文本、或
-`wa rules confirm <名>`；普通 `wa send`（如「请稍等」）不推进。
+通知里给 `proposedNextStage` 与 `msgId`，推进必须显式——
+`wa send --advance <msgId>`（绑定你看过的那条提议，新消息覆盖后
+旧 msgId 拒绝入队、不匹配会发通知）回执成功、或发送与
+`suggestedReply` 完全一致的文本、或 `wa rules confirm <名> [msgId]`；普通 `wa send`（如「请稍等」）不推进。
 每条新消息都会覆盖或清除旧的 pending 提议，过期提议不会被后来的
 无关发送误推进。`wa rules reset <名>` 可重置。
 自动回复模式下阶段也只在自动回复真正发出后推进。坏正则的 transition
@@ -151,3 +155,13 @@ msgId/seq 集合去重，不要只用「seq 大于水位」），消息类通知
   （护照、证件、财务信息等）。成交与否永远由账号主人决定。
 - `data/`（登录态、消息库、真实规则）只留本地，绝不提交仓库/分享。
 - 用完监控记得 `./run.sh stop`。
+
+## LID 寻址与查询限流
+
+WhatsApp 现在用 LID 寻址：首发前经 `onWhatsApp` 解析，入站 `@lid`
+消息用 `senderPn` 还原手机号，号码↔LID 映射缓存于 `data/lid-map.json`
+（双向，`wa read`/规则按手机号匹配，缓存命中不再查询）。
+查询 10 秒超时（超时不算发送不确定）；查询无结果只报「无结果重试」，
+只有明确 `exists=false` 才报未注册。`wa check` 默认限 60 次/小时、
+陌生号码首发限 20 个/天（`WA_CHECK_PER_HOUR` /
+`WA_FIRST_CONTACT_PER_DAY` 可调），防触发风控。

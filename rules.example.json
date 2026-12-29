@@ -1,0 +1,134 @@
+{
+  "rules": [
+    {
+      "comment": "Example: private-driver price negotiation with a placeholder number. Confirm details first, bargain last. Never book/pay/send personal info. Replace number/prices/currency with your own in data/rules.json.",
+      "enabled": true,
+      "initialStage": "confirm",
+      "name": "example-driver-negotiation",
+      "number": "201234567890",
+      "stages": {
+        "bargain": {
+          "default": {
+            "next": "bargain",
+            "note": "unclear bargain reply -> no auto-reply, user decides",
+            "reply": null
+          },
+          "transitions": [
+            {
+              "next": "done",
+              "note": "driver quoted price in range -> wait reply, user decides final",
+              "reply": "Please wait, I confirm with my partner.",
+              "when": {
+                "priceBetween": [
+                  2500,
+                  3300
+                ]
+              }
+            },
+            {
+              "next": "done",
+              "note": "driver seems to accept 3000 -> wait reply, user decides final",
+              "reply": "Please wait, I confirm with my partner.",
+              "when": {
+                "any": [
+                  "\\b(yes|ok|okay|agree|deal|accept|sure)\\b"
+                ]
+              }
+            },
+            {
+              "next": "done",
+              "note": "driver insists (likely 3300) -> wait reply, user decides",
+              "reply": "Please wait, I confirm with my partner.",
+              "when": {
+                "any": [
+                  "\\b(no|not possible|cannot|can't|cant|last price|final)\\b"
+                ]
+              }
+            }
+          ]
+        },
+        "confirm": {
+          "default": {
+            "next": "confirm",
+            "note": "unclear confirmation -> no auto-reply, user decides",
+            "reply": null
+          },
+          "transitions": [
+            {
+              "next": "confirm",
+              "note": "details problem (USD/prepay/extra/different driver/negative) -> no auto-reply, user decides",
+              "reply": null,
+              "when": {
+                "any": [
+                  "\\b(usd|dollars?)\\b|\\$",
+                  "\\b(prepay|prepaid|deposit|advance|pay now|pay first|transfer|bank|visa|card)\\b",
+                  "\\b(extra|additional|plus|toll|parking).{0,20}\\b(charge|fee|cost|pay)\\b",
+                  "\\b(my brother|my friend|another driver|other driver|someone else)\\b.{0,30}\\b(drive|driver|pick|come)\\b|\\bhe will drive\\b",
+                  "\\b(no|not possible|cannot|can't|cant)\\b"
+                ]
+              }
+            },
+            {
+              "next": "bargain",
+              "note": "details confirmed -> bargain 3000 EGP",
+              "reply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in? If yes, we book with you now.",
+              "when": {
+                "any": [
+                  "\\begp\\b",
+                  "egyptian pound",
+                  "\\bcash\\b",
+                  "\\ball[- ]?in\\b"
+                ],
+                "minSignals": 1,
+                "signals": [
+                  "\\begp\\b",
+                  "egyptian pound",
+                  "\\bcash\\b",
+                  "\\ball[- ]?in\\b",
+                  "\\binclud(e|es|ed|ing)\\b",
+                  "\\btotal\\b",
+                  "\\byes\\b",
+                  "\\bok(ay)?\\b",
+                  "\\bcorrect\\b",
+                  "\\bsure\\b",
+                  "\\bno extra\\b",
+                  "\\b(3\\.5|4)\\s*(hours?|hrs?|h)\\b"
+                ]
+              }
+            },
+            {
+              "next": "bargain",
+              "note": "details confirmed (>=2 signals) -> bargain 3000 EGP",
+              "reply": "Thank you. Other drivers quoted us 3000 EGP total for the same trip. Can you do 3000 EGP all-in? If yes, we book with you now.",
+              "when": {
+                "minSignals": 2,
+                "signals": [
+                  "\\begp\\b",
+                  "egyptian pound",
+                  "\\bcash\\b",
+                  "\\ball[- ]?in\\b",
+                  "\\binclud(e|es|ed|ing)\\b",
+                  "\\btotal\\b",
+                  "\\byes\\b",
+                  "\\bok(ay)?\\b",
+                  "\\bcorrect\\b",
+                  "\\bsure\\b",
+                  "\\bno extra\\b",
+                  "\\b(3\\.5|4)\\s*(hours?|hrs?|h)\\b"
+                ]
+              }
+            }
+          ]
+        },
+        "done": {
+          "default": {
+            "next": "done",
+            "note": "done, no auto-reply",
+            "reply": null
+          },
+          "transitions": []
+        }
+      }
+    }
+  ]
+}

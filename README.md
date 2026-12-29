@@ -168,11 +168,16 @@ WhatsApp 现在用 LID 寻址：首发前经 `onWhatsApp` 解析，入站 `@lid`
 
 ## 入站媒体下载
 
-入站图片/视频/文档/音频由守护进程自动下载到 `data/media/<msgId>.<ext>`
-（目录 0700、文件 0600；扩展名只按 mimetype 白名单，不用发送方文件名；
-msgId 做路径消毒）。默认上限 20MB（`WA_MEDIA_MAX_BYTES` 可调，
-`WA_MEDIA_DIR` 改目录，`WA_MEDIA_DOWNLOAD=0` 关闭，下载超时
-`WA_MEDIA_TIMEOUT_MS` 默认 60 秒）。落盘与通知记录带
-`media:{type,path,mimetype,size}`，`wa read`/`wa inbox` 显示路径；
-下载失败只记 `mediaError`，不阻塞消息。注意：只保存下载后的文件，
-不存原始 media key——功能上线前收到的媒体无法补下载。
+入站图片/视频/文档/音频先落盘通知（`media.status:pending`），再由守护进程
+流式下载到 `data/media/<msgId>.<ext>`（目录 0700、文件 0600；扩展名只按
+mimetype 白名单，不用发送方文件名；msgId 做路径消毒），完成后补发
+`media_ready`/`media_failed` 通知带路径——下载崩溃/超时不丢消息。流式计数：
+超上限或超时即销毁流、删临时文件，不整载内存。默认单文件上限 20MB
+（`WA_MEDIA_MAX_BYTES`）、陌生人媒体总配额 500MB
+（`WA_MEDIA_TOTAL_MAX_BYTES`，规则内发送者豁免）、保留 30 天
+（`WA_MEDIA_RETENTION_DAYS`）；`WA_MEDIA_DIR` 改目录，
+`WA_MEDIA_DOWNLOAD=0` 关闭，下载超时 `WA_MEDIA_TIMEOUT_MS` 默认 60 秒。
+viewOnce 媒体默认不下载只记收到（`WA_MEDIA_VIEWONCE=1` 才下载）。
+`wa read`/`wa inbox` 显示路径；下载失败只记 `mediaError`，不阻塞消息。
+注意：只保存下载后的文件，不存原始 media key——功能上线前收到的媒体
+无法补下载。

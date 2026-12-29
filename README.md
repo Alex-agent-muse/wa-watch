@@ -175,8 +175,8 @@ mimetype 白名单，不用发送方文件名；msgId 做路径消毒），完�
 进行，不阻塞同批后续消息；超时是硬截止（下载器不返回、流中途卡住都算），
 到时销毁流、删临时文件。流式计数超上限同样销毁，不整载内存。默认单文件
 上限 20MB（`WA_MEDIA_MAX_BYTES`）、陌生人媒体总配额 500MB
-（`WA_MEDIA_TOTAL_MAX_BYTES`，规则内发送者豁免；并发下载按声明大小预留
-配额，不会一起超额）、保留 30 天（`WA_MEDIA_RETENTION_DAYS`，只删本工具
+（`WA_MEDIA_TOTAL_MAX_BYTES`，规则内发送者豁免；并发下载按启动顺序预留配额、落盘前重算用量，谎报大小也
+不会一起超额；后台下载并发上限 3，`WA_MEDIA_CONCURRENCY` 可调）、保留 30 天（`WA_MEDIA_RETENTION_DAYS`，只删本工具
 命名的文件，目录里的其他文件不动也不计配额）；`WA_MEDIA_DIR` 改目录，
 `WA_MEDIA_DOWNLOAD=0` 关闭，下载超时 `WA_MEDIA_TIMEOUT_MS` 默认 60 秒。
 viewOnce 媒体默认不下载只记收到（嵌套包装与媒体自带 viewOnce 标记都识别，

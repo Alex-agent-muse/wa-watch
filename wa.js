@@ -129,6 +129,8 @@ const MEDIA_DOWNLOAD_ENABLED = process.env.WA_MEDIA_DOWNLOAD !== '0';
 const MEDIA_TOTAL_MAX_BYTES = parseInt(process.env.WA_MEDIA_TOTAL_MAX_BYTES,10) || 500*1024*1024;
 const MEDIA_RETENTION_MS = (parseInt(process.env.WA_MEDIA_RETENTION_DAYS,10) || 30) * 24*60*60*1000;
 const MEDIA_VIEWONCE_DOWNLOAD = process.env.WA_MEDIA_VIEWONCE === '1';
+const MEDIA_CONCURRENCY = Math.max(1,
+  parseInt(process.env.WA_MEDIA_CONCURRENCY,10) || 3); // X2
 // T3/T4/T6: lookup timeout + rate caps (env-tunable, 0 disables a cap)
 const LOOKUP_TIMEOUT_MS = parseInt(process.env.WA_LOOKUP_TIMEOUT_MS,10) || 10000;
 const CHECK_TTL_MS = parseInt(process.env.WA_CHECK_TTL_MS,10) || 2*60*1000;
@@ -1068,13 +1070,39 @@ function pruneMediaDir(dir, retentionMs = MEDIA_RETENTION_MS, now = Date.now()) 
  * overshoot together; declared sizes are reserved up front and the
  * reservation grows with bytes actually written.
  */
-const mediaQuotaReservations = new Map(); // dir -> Set<{bytes}>
-function reservedMediaBytes(dir, except) {
+const mediaQuotaReservations = new Map(); // dir -> Set<{bytes,seq}>
+let mediaReservationSeq = 0;
+/**
+ * Reserved bytes of downloads started BEFORE `beforeSeq` (X1).
+ * Priority by start order: counting every concurrent reservation
+ * lets a batch of under-declared files each see the others at
+ * their declared size while streaming, then all pass; counting
+ * all at commit would discard the whole batch. Earlier starters
+ * claim quota first, later ones see earlier actual bytes.
+ */
+function reservedMediaBytes(dir, except, beforeSeq = Infinity) {
   let n = 0;
   for (const r of mediaQuotaReservations.get(dir) || [])
-    if (r !== except) n += r.bytes;
+    if (r !== except && r.seq < beforeSeq) n += r.bytes;
   return n;
 }
+/** X2: cap background media downloads (default 3, FIFO queue). */
+let mediaActiveDownloads = 0;
+const mediaDownloadWaiters = [];
+async function acquireMediaSlot(maxConcurrent) {
+  if (mediaActiveDownloads < maxConcurrent) { mediaActiveDownloads++; return; }
+  await new Promise((resolve) => mediaDownloadWaiters.push(resolve));
+  mediaActiveDownloads++;
+}
+function releaseMediaSlot() {
+  mediaActiveDownloads = Math.max(0, mediaActiveDownloads - 1);
+  const next = mediaDownloadWaiters.shift();
+  if (next) next();
+}
+/** Msg ids with a media download started / in flight in this
+ * process: X3 dedupes re-notify retries, X4 recovery skips them. */
+const mediaStartedIds = new Set();
+const mediaInFlightIds = new Set();
 /**
  * Stream one inbound media message to MEDIA_DIR via injected
  * deps.download(msg)->Promise<Readable|Buffer> (daemon binds Baileys
@@ -1109,25 +1137,31 @@ async function downloadInboundMedia(msg, info, deps = {}) {
   let activeSrc = null;
   let timedOut = false;
   let timer = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      if (activeSrc && typeof activeSrc.destroy === 'function') {
-        try { activeSrc.destroy(); } catch (e) {}
-      }
-      reject(new Error(`media download timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-  });
-  // The race loser must not surface as an unhandled rejection.
-  timeoutPromise.catch(() => {});
+  let timeoutPromise = null;
+  // X2: queue behind the concurrency cap BEFORE starting the hard
+  // timeout, so queued downloads are not killed while waiting.
+  await acquireMediaSlot(deps.maxConcurrent || MEDIA_CONCURRENCY);
   try {
+    timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        if (activeSrc && typeof activeSrc.destroy === 'function') {
+          try { activeSrc.destroy(); } catch (e) {}
+        }
+        reject(new Error(`media download timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    });
+    // The race loser must not surface as an unhandled rejection.
+    timeoutPromise.catch(() => {});
     fs.mkdirSync(dir, { recursive:true, mode:0o700 });
     try { fs.chmodSync(dir, 0o700); } catch(e){}
     const used = pruneMediaDir(dir, deps.retentionMs != null
       ? deps.retentionMs : MEDIA_RETENTION_MS, deps.now || Date.now());
     if (!deps.quotaExempt && totalMax > 0) {
-      reservation = { bytes: Math.min(info.size || 0, maxBytes) };
-      if (used + reservedMediaBytes(dir, null) + reservation.bytes > totalMax)
+      reservation = { bytes: Math.min(info.size || 0, maxBytes),
+                      seq: ++mediaReservationSeq };
+      if (used + reservedMediaBytes(dir, null, reservation.seq) +
+          reservation.bytes > totalMax)
         return { ...base, error:`media quota exceeded (${used} bytes stored, ` +
           `${totalMax} total cap), not downloaded` };
       if (!mediaQuotaReservations.has(dir))
@@ -1169,7 +1203,8 @@ async function downloadInboundMedia(msg, info, deps = {}) {
           throw new Error(`media too large (>${maxBytes} cap while streaming), discarded`);
         }
         if (!deps.quotaExempt && totalMax > 0 &&
-            used + reservedMediaBytes(dir, reservation) + written > totalMax) {
+            used + reservedMediaBytes(dir, reservation, reservation.seq) +
+            written > totalMax) {
           if (src && typeof src.destroy === 'function') src.destroy();
           throw new Error(`media quota exceeded (${totalMax} total cap), discarded`);
         }
@@ -1177,6 +1212,20 @@ async function downloadInboundMedia(msg, info, deps = {}) {
       }
     } finally { fs.closeSync(fd); }
     if (!written) throw new Error('media download returned no data');
+    if (!deps.quotaExempt && totalMax > 0) {
+      // X1: final quota gate, recomputed fresh at commit. The
+      // streaming check used the stale start-of-download `used`
+      // and peers' declared sizes, so a batch of under-declared
+      // concurrent files could all pass and overshoot together.
+      // Synchronous check+rename: no await in between, so no
+      // concurrent commit can interleave. Earlier starters'
+      // reservations count (priority), later ones do not.
+      const usedNow = pruneMediaDir(dir, deps.retentionMs != null
+        ? deps.retentionMs : MEDIA_RETENTION_MS, deps.now || Date.now());
+      if (usedNow + reservedMediaBytes(dir, reservation, reservation.seq) +
+          written > totalMax)
+        throw new Error(`media quota exceeded (${totalMax} total cap), discarded`);
+    }
     fs.renameSync(tmp, file); tmp = null;
     try { fs.chmodSync(file, 0o600); } catch(e){}
     return { ...base, path: file, size: written };
@@ -1186,6 +1235,7 @@ async function downloadInboundMedia(msg, info, deps = {}) {
       ? e.message : `media download failed: ${e.message}`;
     return { ...base, error: msgText };
   } finally {
+    releaseMediaSlot(); // X2
     if (timer) clearTimeout(timer);
     if (reservation && mediaQuotaReservations.has(dir)) {
       mediaQuotaReservations.get(dir).delete(reservation);
@@ -1209,6 +1259,7 @@ async function downloadInboundMedia(msg, info, deps = {}) {
 function recoverPendingMedia({ stored, storeFn, notifyFn,
                                now = Date.now(),
                                staleMs = MEDIA_DOWNLOAD_TIMEOUT_MS + 30000,
+                               inFlightIds = mediaInFlightIds,
                                logFn = log }) {
   const updated = new Set((stored || [])
     .filter((m) => m.mediaUpdateFor).map((m) => m.mediaUpdateFor));
@@ -1217,6 +1268,10 @@ function recoverPendingMedia({ stored, storeFn, notifyFn,
     if (!m.id || m.fromMe || m.mediaUpdateFor) continue;
     if (!m.media || m.media.status !== 'pending') continue;
     if (updated.has(m.id)) continue;
+    // X4: a download still running in THIS process (queued behind
+    // the concurrency cap, or started late after a slow auto-reply)
+    // is not orphaned however old the store row is.
+    if (inFlightIds && inFlightIds.has(m.id)) continue;
     const atMs = Date.parse(m.at || '');
     if (!atMs || now - atMs < staleMs) continue;
     const mediaError = 'media download interrupted (daemon restart or ' +
@@ -1225,6 +1280,26 @@ function recoverPendingMedia({ stored, storeFn, notifyFn,
                     status: 'failed',
                     ...(m.media.viewOnce ? { viewOnce: true } : {}),
                     ...(m.media.fileName ? { fileName: m.media.fileName } : {}) };
+    // X4: notify FIRST. Writing the update row first made a
+    // failed/false notification unrecoverable (the row marks the
+    // id updated, so no later run ever re-notifies). Notify-first
+    // worst case duplicates the notice if the store then fails.
+    let notified;
+    try {
+      notified = notifyFn({ type: 'media_failed', msgId: m.id,
+                 number: m.number,
+                 ...(m.lid ? { lid: m.lid } : {}), media, mediaError,
+                 text: m.text || `(${m.media.type})`, rule: null,
+                 recovered: true,
+                 note: '媒体下载中断已恢复标记失败，见 mediaError' });
+    } catch (e) {
+      logFn(`pending media recovery notify failed for ${m.id}: ${e.message}`);
+      continue;
+    }
+    if (!notified) {
+      logFn(`pending media recovery notify returned false for ${m.id}; will retry`);
+      continue;
+    }
     try {
       storeFn({ id: `${m.id}:media`, mediaUpdateFor: m.id, jid: m.jid,
                 number: m.number, ...(m.lid ? { lid: m.lid } : {}),
@@ -1234,13 +1309,6 @@ function recoverPendingMedia({ stored, storeFn, notifyFn,
       logFn(`pending media recovery store failed for ${m.id}: ${e.message}`);
       continue;
     }
-    try {
-      notifyFn({ type: 'media_failed', msgId: m.id, number: m.number,
-                 ...(m.lid ? { lid: m.lid } : {}), media, mediaError,
-                 text: m.text || `(${m.media.type})`, rule: null,
-                 recovered: true,
-                 note: '媒体下载中断已恢复标记失败，见 mediaError' });
-    } catch (e) { logFn(`pending media recovery notify failed for ${m.id}: ${e.message}`); }
     recovered++;
   }
   return recovered;
@@ -1334,10 +1402,17 @@ async function handleIncoming(msg, deps) {
   // (tests / shutdown accounting); failures land as media_failed.
   const startMedia = () => {
     if (!mediaDownloadable) return null;
+    // X3: download even when the message notification failed, but
+    // only once per msg id - reconciliation re-runs handleIncoming
+    // for the un-notified message and must not download twice.
+    const started = deps.mediaStartedIds || mediaStartedIds;
+    if (started.has(id)) return null;
+    started.add(id);
+    mediaInFlightIds.add(id); // X4: recovery skips in-flight
     const task = finishMedia().catch((e) => {
       try { deps.log(`media background task failed for ${id}: ${e.message}`); }
       catch (_) {}
-    });
+    }).finally(() => mediaInFlightIds.delete(id));
     if (Array.isArray(deps.mediaTasks)) deps.mediaTasks.push(task);
     return task;
   };
@@ -1385,7 +1460,7 @@ async function handleIncoming(msg, deps) {
                              note: resolved.unresolved
                                ? '无规则匹配，仅落盘，转告用户（发送者为未映射 LID，号码未知）'
                                : '无规则匹配，仅落盘，转告用户' });
-    if (!ok) return 'notify-failed'; // stay unseen; reconcile补发
+    if (!ok) { startMedia(); return 'notify-failed'; } // X3: media still downloads; stay unseen
     markSeen(ok);
     startMedia(); // W2: background, do not block the batch
     return 'notified';
@@ -1415,6 +1490,7 @@ async function handleIncoming(msg, deps) {
   const notifyResult = deps.notify(entry);
   if (!notifyResult) {
     deps.saveState(); // persist pending overwrite; message stays unseen
+    startMedia(); // X3: media still downloads despite notify failure
     return 'notify-failed';
   }
   deps.state.history.push({ at: ts(), rule: rule.name, id, incoming: text,
@@ -3412,6 +3488,72 @@ async function cmdDryRun() {
           storeFn:(r)=>addedP.push(r),
           notifyFn:(e)=>{notifiedP.push(e);return true;}, logFn:()=>{} });
         check('pending recovery idempotent', nP2===0); }
+      // X1: concurrent under-declared downloads cannot overshoot
+      // the stranger quota (declared 1, actual 80, cap 100, x5)
+      { const tmpX = fs.mkdtempSync(path.join(require('os').tmpdir(),'wa-dryrunX-'));
+        try {
+          const rs = await Promise.all([0,1,2,3,4].map((i) =>
+            downloadInboundMedia({key:{id:'X'+i}}, {...info,size:1},
+              { mediaDir:tmpX, totalMaxBytes:100, maxConcurrent:5,
+                download: async()=>Buffer.from('z'.repeat(80)) })));
+          const onDisk = pruneMediaDir(tmpX, 30*864e5);
+          check('X1 under-declared concurrent downloads respect quota',
+                rs.filter((r)=>r.path).length===1 && onDisk===80 &&
+                rs.filter((r)=>/quota/.test(r.error||'')).length===4);
+        } finally { fs.rmSync(tmpX,{recursive:true,force:true}); } }
+      // X2: background download concurrency cap
+      { let active=0, peak=0;
+        const rs = await Promise.all([0,1,2,3,4,5].map((i) =>
+          downloadInboundMedia({key:{id:'C'+i}}, {...info,size:1},
+            { mediaDir:tmpM, quotaExempt:true, maxConcurrent:2,
+              download: async()=>{ active++; peak=Math.max(peak,active);
+                await new Promise((r)=>setTimeout(r,30)); active--;
+                return Buffer.from('q'); } })));
+        check('X2 media download concurrency capped',
+              peak===2 && rs.every((r)=>r.path)); }
+      // X3: notify failure still downloads, exactly once across
+      // the reconciliation re-run
+      { const storedX=[], notifiedX=[], tasksX=[]; let dlCalls=0;
+        const stX={seenIds:[],pendingNotifyIds:[],ruleStages:{},pendingStages:{},history:[]};
+        const imgX = { key:{id:'IMGX',remoteJid:'201234567890@s.whatsapp.net'},
+          message:{ imageMessage:{ mimetype:'image/jpeg', caption:'x3' } } };
+        const depsX = { rules:[], state:stX, storedIds:new Set(),
+          store:(r)=>storedX.push(r),
+          notify:(e)=>{notifiedX.push(e); return e.type!=='message';},
+          saveState:()=>{}, send:async()=>'x', log:()=>{},
+          lidMap:loadLidMap(path.join(tmpM,'lid.json')), mediaDir:tmpM,
+          mediaTasks:tasksX, mediaStartedIds:new Set(),
+          downloadMedia: async()=>{ dlCalls++; return Buffer.from('x3jpeg'); } };
+        const rX1 = await handleIncoming(imgX, depsX);
+        const rX2 = await handleIncoming(imgX, depsX); // reconcile re-run
+        await Promise.all(tasksX);
+        check('X3 notify-failed media downloads once',
+              rX1==='notify-failed' && rX2==='notify-failed' &&
+              dlCalls===1 &&
+              notifiedX.some((e)=>e.type==='media_ready') &&
+              storedX.some((r)=>r.mediaUpdateFor==='IMGX' &&
+                                 r.media.status==='ready')); }
+      // X4: recovery notify=false retries later, in-flight skipped
+      { const storedR=[{id:'R1',number:'201234567890',text:'pic',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending'}},
+          {id:'R2',number:'201234567890',text:'pic2',
+            at:new Date(Date.now()-3600e3).toISOString(),
+            media:{type:'image',mimetype:'image/jpeg',status:'pending'}}];
+        const addedR=[];
+        const nR1 = recoverPendingMedia({ stored:storedR,
+          storeFn:(r)=>addedR.push(r), notifyFn:()=>false, logFn:()=>{},
+          inFlightIds:new Set(['R2']) });
+        check('X4 recovery notify=false writes nothing, in-flight skipped',
+              nR1===0 && addedR.length===0);
+        const notifiedR=[];
+        const nR2 = recoverPendingMedia({ stored:storedR,
+          storeFn:(r)=>addedR.push(r),
+          notifyFn:(e)=>{notifiedR.push(e);return true;}, logFn:()=>{},
+          inFlightIds:new Set(['R2']) });
+        check('X4 recovery retries after notify succeeds',
+              nR2===1 && addedR[0].mediaUpdateFor==='R1' &&
+              notifiedR[0].msgId==='R1'); }
     } finally { fs.rmSync(tmpM,{recursive:true,force:true}); }
   }
 

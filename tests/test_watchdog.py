@@ -17,6 +17,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHDOG = os.path.join(ROOT, "watchdog.py")
 
 
+def _kill_quiet(pid):
+    try:
+        os.kill(pid, 9)
+    except Exception:
+        pass
+
+
 class WatchdogTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="wa-watchdog-test-")
@@ -311,6 +318,113 @@ echo started
         out = self.run_wd()
         self.assertEqual(out["action"], "restarted")
 
+    def test_stale_lock_alone_is_not_supposed(self):
+        # Dead holder left its lock, no watch.pid (explicit stop
+        # removed it): the stale lock must not keep the watchdog
+        # restarting a daemon the operator stopped.
+        self.write("watch.lock", {"pid": 999999}, age_secs=3600)
+        self.write("heartbeat", {"connected": False}, age_secs=3600)
+        out = self.run_wd()
+        self.assertEqual(out["action"], "not_supposed")
+        self.assertFalse(out["alert"])
+        self.assertEqual(self.restarts(), 0)
+
+    def test_run_sh_stop_removes_stale_lock_and_watchdog_stays_off(self):
+        import shutil
+        home = os.path.join(self.tmp, "install")
+        data = os.path.join(home, "data")
+        os.makedirs(data)
+        shutil.copy(os.path.join(ROOT, "run.sh"), home)
+        # Daemon already dead, stale lock + watch.pid remain.
+        with open(os.path.join(data, "watch.lock"), "w") as f:
+            json.dump({"pid": 999999, "procStart": "1"}, f)
+        with open(os.path.join(data, "watch.pid"), "w") as f:
+            f.write("999999\n")
+        with open(os.path.join(data, "heartbeat"), "w") as f:
+            json.dump({"connected": False}, f)
+        old = time.time() - 3600
+        for name in ("watch.lock", "watch.pid", "heartbeat"):
+            os.utime(os.path.join(data, name), (old, old))
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(data, "watch.pid")))
+        self.assertFalse(os.path.exists(os.path.join(data, "watch.lock")))
+        out = self.run_wd(WA_HOME=home, WA_DATA=data)
+        self.assertEqual(out["action"], "not_supposed")
+        self.assertEqual(self.restarts(), 0)
+
+    def test_malformed_terminal_marker_never_restarts(self):
+        # Valid JSON but no `at` field: malformed, not absence.
+        self.supposed_dead()
+        self.write("terminal-stop.json", {})
+        out = self.run_wd()
+        self.assertEqual(out["action"], "terminal_unknown")
+        self.assertTrue(out["alert"])
+        self.assertEqual(self.restarts(), 0)
+
+    def test_verify_window_runs_from_restart_return(self):
+        # Restart command slower than VERIFY: the verify window
+        # starts when the command returns, not at watchdog start.
+        slow = os.path.join(self.tmp, "slow-restart.sh")
+        with open(slow, "w") as f:
+            f.write(f"""#!/bin/bash
+sleep 3
+sleep 30 >/dev/null 2>&1 & echo $! > "{self.tmp}/daemon.pid"
+python3 - "{self.data}" "$(cat {self.tmp}/daemon.pid)" <<'PY'
+import json, sys
+data, pid = sys.argv[1], int(sys.argv[2])
+open(data + "/watch.lock", "w").write(json.dumps({{"pid": pid}}))
+open(data + "/heartbeat", "w").write(json.dumps(
+    {{"pid": pid, "connected": True}}))
+PY
+echo started
+""")
+        os.chmod(slow, 0o755)
+        self.supposed_dead()
+        out = self.run_wd(WA_RESTART_CMD=slow, WA_WATCHDOG_VERIFY_SECS="2")
+        self.assertEqual(out["action"], "restarted")
+
+    def test_run_sh_start_setsid_and_stop_cleans_up(self):
+        home = os.path.join(self.tmp, "install")
+        os.makedirs(os.path.join(home, "data"))
+        import shutil
+        shutil.copy(os.path.join(ROOT, "run.sh"), home)
+        with open(os.path.join(home, "wa.js"), "w") as f:
+            f.write("""
+const fs = require('fs');
+const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+const ps = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+fs.writeFileSync('data/watch.lock', JSON.stringify(
+  {pid: process.pid, procStart: ps, command: 'watch'}));
+fs.writeFileSync('data/heartbeat', JSON.stringify(
+  {pid: process.pid, connected: true}));
+setInterval(() => {}, 1000);
+""")
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "start"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        pid = int(open(os.path.join(home, "data", "watch.pid")).read())
+        self.addCleanup(lambda: _kill_quiet(pid))
+        # setsid: daemon leads its own process group, so a hook
+        # timeout killing the watchdog's group cannot kill it.
+        self.assertEqual(os.getpgid(pid), pid)
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("daemon still alive after stop")
+        self.assertFalse(os.path.exists(
+            os.path.join(home, "data", "watch.pid")))
+        self.assertFalse(os.path.exists(
+            os.path.join(home, "data", "watch.lock")))
+
     def test_hook_missing_watchdog_alerts_once(self):
         stub = os.path.join(self.tmp, "hook-runtime.sh")
         with open(stub, "w") as f:
@@ -326,6 +440,18 @@ echo started
         r2 = subprocess.run(["bash", script], env=env,
                             capture_output=True, text=True, timeout=30)
         self.assertIn("SILENT", r2.stdout, r2.stderr)
+        # Synthetic alert persists: after the re-alert interval
+        # (marker mtime) it wakes again, then dedupes again -
+        # not one wake followed by permanent silence.
+        marker = os.path.join(self.data, "watchdog-hook-alerted")
+        old = time.time() - 4 * 3600
+        os.utime(marker, (old, old))
+        r3 = subprocess.run(["bash", script], env=env,
+                            capture_output=True, text=True, timeout=30)
+        self.assertIn("WAKE", r3.stdout, r3.stderr)
+        r4 = subprocess.run(["bash", script], env=env,
+                            capture_output=True, text=True, timeout=30)
+        self.assertIn("SILENT", r4.stdout, r4.stderr)
 
     def test_run_sh_stop_does_not_kill_reused_pid(self):
         import shutil
@@ -346,9 +472,12 @@ echo started
         self.assertIsNone(victim.poll())
         self.assertFalse(os.path.exists(
             os.path.join(home, "data", "watch.pid")))
+        # The stale lock (recorded identity dead) is removed by
+        # stop, so it cannot keep the watchdog restarting.
+        self.assertFalse(os.path.exists(
+            os.path.join(home, "data", "watch.lock")))
         # Fallback path: only watch.pid, pointing at a non-wa
         # process - also must not be signalled.
-        os.remove(os.path.join(home, "data", "watch.lock"))
         with open(os.path.join(home, "data", "watch.pid"), "w") as f:
             f.write(f"{victim.pid}\n")
         r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],

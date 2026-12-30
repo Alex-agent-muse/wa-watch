@@ -2,8 +2,11 @@
 # start/stop/status wrapper for `wa watch` daemon
 # The daemon's own lock (data/watch.lock, JSON {pid,...} or legacy bare
 # pid) is the source of truth (N11); data/watch.pid only records that
-# the daemon is *supposed* to be running (hook heartbeat check, N4)
-# and is removed by stop.
+# the daemon is *supposed* to be running (watchdog check, N4) and is
+# removed by stop. Stop also removes a dead holder's stale lock, so
+# neither file keeps the watchdog restarting a stopped daemon (the
+# watchdog keys "supposed" off watch.pid or a *live* lock holder,
+# never off a stale lock file alone).
 # Identity checks: a recorded pid is only signalled / counted as
 # running if it is alive AND, when the lock recorded procStart, the
 # process start-time still matches (pid reuse must not get an
@@ -30,7 +33,20 @@ except Exception:
     print(int(raw), "-", "-")
 PY
 }
-alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+alive() {
+  [ -n "$1" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  # A zombie still answers kill -0 but is dead (same check as
+  # watchdog.py); without /proc, the kill -0 result stands.
+  python3 - "$1" <<'PY' 2>/dev/null
+import sys
+try:
+    stat = open(f"/proc/{sys.argv[1]}/stat", "rb").read()
+except Exception:
+    sys.exit(0)
+sys.exit(1 if stat.rsplit(b")", 1)[1].split()[0] == b"Z" else 0)
+PY
+}
 proc_start() {
   python3 - "$1" <<'PY' 2>/dev/null
 import sys
@@ -61,7 +77,14 @@ case "$1" in
     if [ -n "$pid" ]; then
       echo "already running (pid $pid)"; exit 0
     fi
-    nohup node wa.js watch >> data/wa.log 2>&1 &
+    # setsid: the daemon must not share the caller's process
+    # group - a hook timeout killing the watchdog's group would
+    # otherwise take the just-started daemon down with it.
+    if command -v setsid >/dev/null 2>&1; then
+      setsid nohup node wa.js watch >> data/wa.log 2>&1 &
+    else
+      nohup node wa.js watch >> data/wa.log 2>&1 &
+    fi
     child=$!
     # Verify it actually took the lock and stayed up (N11): a daemon
     # refused by the lock or bad rules must not report "started".
@@ -78,25 +101,49 @@ case "$1" in
     echo "started (pid $child), log: $(pwd)/data/wa.log"
     ;;
   stop)
+    lock_raw="$(cat "$LOCK_FILE" 2>/dev/null || true)"
     read -r pid start _cmd <<EOF
 $(lock_info || true)
 EOF
+    signalled=""
     if [ -n "$pid" ] && identity_ok "$pid" "$start"; then
-      kill "$pid" && echo "stopped (pid $pid)"
+      if kill "$pid"; then echo "stopped (pid $pid)"; signalled="$pid"; fi
     else
       # Fallback: watch.pid. No procStart recorded there, so verify
       # the cmdline really is the wa daemon before signalling -
       # a reused pid must never be killed.
       pid="$(cat "$PID_FILE" 2>/dev/null || true)"
       if alive "$pid" && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "wa\.js"; then
-        kill "$pid" && echo "stopped (pid $pid)"
+        if kill "$pid"; then echo "stopped (pid $pid)"; signalled="$pid"; fi
       elif alive "$pid"; then
         echo "not running (watch.pid $pid is not the wa daemon; pid reused, not signalling)"
       else
         echo "not running"
       fi
     fi
+    # Give a signalled holder a moment to exit (and drop its own
+    # lock) before deciding the lock is stale.
+    if [ -n "$signalled" ]; then
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+        alive "$signalled" || break
+        sleep 0.2
+      done
+    fi
     rm -f "$PID_FILE"
+    # Remove a dead holder's stale lock: left behind, it must not
+    # keep the watchdog treating the daemon as supposed-to-run
+    # after an explicit stop. Only remove the exact lock content
+    # seen at entry (a new daemon may have taken a fresh lock in
+    # the meantime) and only when its holder is not a live,
+    # non-reused process.
+    if [ -f "$LOCK_FILE" ] && [ "$(cat "$LOCK_FILE" 2>/dev/null || true)" = "$lock_raw" ]; then
+      read -r pid start _cmd <<EOF
+$(lock_info || true)
+EOF
+      if [ -z "$pid" ] || ! identity_ok "$pid" "$start"; then
+        rm -f "$LOCK_FILE"
+      fi
+    fi
     ;;
   status)
     pid="$(holder_pid || true)"

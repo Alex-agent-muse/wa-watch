@@ -21,10 +21,12 @@ intent cannot be persisted, the restart does not run.
 Terminal stops (logged out / forbidden / replaced / repeated 500 /
 bad rules, marked by the daemon in data/terminal-stop.json) are
 never auto-restarted: restarting would fight another session or
-hammer a banned/logged-out account. An unreadable terminal marker
-(corrupt / IO error, i.e. not simply missing) is treated the same
-way - alert, never restart - because "cannot read the marker" must
-not be read as "no marker". The daemon also records the terminal
+hammer a banned/logged-out account. An unreadable or malformed
+terminal marker (corrupt / IO error / valid JSON without the `at`
+field the daemon always writes - i.e. anything but simply missing
+or a well-formed record) is treated the same way - alert, never
+restart - because "cannot read the marker" must not be read as
+"no marker". The daemon also records the terminal
 stop in the heartbeat file if the marker write itself fails.
 
 Terminal and gave-up states re-alert periodically (default every
@@ -36,10 +38,16 @@ forever on a permanent failure.
 
 "Supposed to be running" is keyed off data/watch.pid (written by
 run.sh start, removed by run.sh stop) OR a live watch.lock holder.
-Keying off the lock alone misses the incident this fixes: a daemon
-that exits cleanly removes its lock, so lock-absence looked like an
-intentional stop for ~21 hours. After a VM reboot watch.pid
-survives while the process does not, so the first poll restarts it.
+A stale lock file left by a dead holder does NOT count: keying off
+lock existence alone would make run.sh stop unable to stop the
+watchdog (stop removes watch.pid, the stale lock would keep
+"supposed" true and the daemon would be restarted against the
+operator's intent). run.sh stop also removes a dead holder's stale
+lock. Keying off the lock alone also misses the incident this
+fixes: a daemon that exits cleanly removes its lock, so
+lock-absence looked like an intentional stop for ~21 hours. After
+a VM reboot watch.pid survives while the process does not, so the
+first poll restarts it.
 Coverage limit: a daemon started directly (`node wa.js watch`,
 no run.sh) has no watch.pid, so after a clean exit nothing marks
 it as supposed-to-run and the watchdog will not restart it; while
@@ -258,7 +266,10 @@ def health(now):
     holder = holder_info()
     alive, pid, lock_mtime = holder["alive"], holder["pid"], holder["lock_mtime"]
     pid_mtime = mtime(p("watch.pid"))
-    supposed = pid_mtime is not None or lock_mtime is not None
+    # A stale lock from a dead holder is not "supposed": run.sh
+    # stop removes watch.pid, and a leftover lock must not keep
+    # the watchdog restarting a daemon the operator stopped.
+    supposed = pid_mtime is not None or alive is True
     hb, hb_err = read_json(p("heartbeat"))
     hb_mtime = mtime(p("heartbeat"))
     hb_age = int(now - hb_mtime) if hb_mtime else None
@@ -270,7 +281,8 @@ def health(now):
             "lock_command": holder["command"],
             "heartbeat_age_secs": hb_age, "connected": connected}
     if not supposed:
-        return {**info, "status": "not_supposed", "reason": "no watch.pid/lock"}
+        return {**info, "status": "not_supposed",
+                "reason": "no watch.pid and no live lock holder"}
     # A login/status process holding the session lock is not the
     # daemon: never kill it, never restart over it, stay silent.
     if alive is True and holder["command"] in ("login", "status"):
@@ -292,6 +304,14 @@ def health(now):
             return {**info, "status": "terminal_unknown",
                     "reason": f"terminal-stop marker unreadable ({term_err}); "
                               f"not restarting over an unreadable marker"}
+        if term_err is None:
+            # Marker file exists and parses, but is not a terminal
+            # record (no `at`, e.g. {}): malformed, not absence.
+            # The daemon always writes `at`; anything else means
+            # the marker state is unknown - alert, never restart.
+            return {**info, "status": "terminal_unknown",
+                    "reason": "terminal-stop marker malformed (no `at` "
+                              "field); not restarting over a malformed marker"}
         if isinstance(hb, dict) and hb.get("terminal"):
             # Marker write failed in the daemon; it recorded the
             # terminal stop in the heartbeat instead.
@@ -382,9 +402,14 @@ def restart(now, before):
         if not stopped:
             return False, f"could not stop hung holder: {detail}"
     cmd = os.environ.get("WA_RESTART_CMD") or f"{HOME}/run.sh start"
+    cmd_started = time.time()
     try:
+        # Own session: a hook timeout killing the watchdog's
+        # process group must not take the just-started daemon
+        # (or the restart command still starting it) down with it.
         r = subprocess.run(cmd, shell=True, timeout=60,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           start_new_session=True)
         out = (r.stdout + r.stderr).strip()[-500:]
         rc = r.returncode
     except subprocess.TimeoutExpired:
@@ -394,12 +419,16 @@ def restart(now, before):
     if rc != 0:
         return False, f"restart exit {rc}: {out}"
     before_id = (before["pid"], str(before["proc_start"]))
-    deadline = now + VERIFY
+    # Verify window runs from the restart command's return, not
+    # from watchdog start: stopping a hung holder (TERM+KILL) and
+    # a slow start can eat most of VERIFY before the new daemon
+    # even exists, and it still deserves the full window to beat.
+    deadline = time.time() + VERIFY
     while time.time() < deadline:
         holder = holder_info()
         hb, _ = read_json(p("heartbeat"))
         hb_mtime = mtime(p("heartbeat"))
-        if holder["alive"] and hb_mtime and hb_mtime >= now - 5 \
+        if holder["alive"] and hb_mtime and hb_mtime >= cmd_started - 5 \
                 and isinstance(hb, dict) and hb.get("pid") == holder["pid"]:
             holder_id = (holder["pid"], str(holder["proc_start"]))
             if holder_id != before_id:

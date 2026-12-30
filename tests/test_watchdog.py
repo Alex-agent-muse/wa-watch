@@ -485,6 +485,162 @@ setInterval(() => {}, 1000);
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(victim.poll())
 
+    # --- review round 4: run.sh stop vs hung holder, login lock,
+    # --- WA_HOME/WA_DATA env collision, non-run.sh supervision
+
+    def _install(self):
+        import shutil
+        home = os.path.join(self.tmp, "install")
+        os.makedirs(os.path.join(home, "data"), exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "run.sh"), home)
+        return home, os.path.join(home, "data")
+
+    def test_run_sh_stop_kills_term_ignoring_holder(self):
+        # wa.js handles SIGTERM in JS; a deadlocked event loop
+        # never receives it. stop must escalate to KILL (identity
+        # re-verified) and only then report stopped - otherwise
+        # the watchdog KILLs+restarts it, undoing the stop.
+        home, data = self._install()
+        holder = subprocess.Popen([sys.executable, "-c",
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        time.sleep(0.5)  # let the SIG_IGN handler install
+        with open(os.path.join(data, "watch.lock"), "w") as f:
+            json.dump({"pid": holder.pid,
+                       "procStart": self.proc_start(holder.pid),
+                       "command": "watch"}, f)
+        with open(os.path.join(data, "watch.pid"), "w") as f:
+            f.write(f"{holder.pid}\n")
+        with open(os.path.join(data, "heartbeat"), "w") as f:
+            json.dump({"connected": False, "pid": holder.pid}, f)
+        old = time.time() - 3600
+        for name in ("watch.lock", "watch.pid", "heartbeat"):
+            os.utime(os.path.join(data, name), (old, old))
+        env = {**os.environ, "WA_STOP_TERM_SECS": "1",
+               "WA_STOP_KILL_SECS": "2"}
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("stopped", r.stdout)
+        self.assertIsNotNone(holder.poll())  # really dead, via KILL
+        self.assertFalse(os.path.exists(os.path.join(data, "watch.pid")))
+        self.assertFalse(os.path.exists(os.path.join(data, "watch.lock")))
+        out = self.run_wd(WA_HOME=home, WA_DATA=data)
+        self.assertEqual(out["action"], "not_supposed")
+        self.assertEqual(self.restarts(), 0)
+
+    def test_run_sh_stop_does_not_kill_login_holder(self):
+        home, data = self._install()
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        with open(os.path.join(data, "watch.lock"), "w") as f:
+            json.dump({"pid": holder.pid,
+                       "procStart": self.proc_start(holder.pid),
+                       "command": "login"}, f)
+        with open(os.path.join(data, "watch.pid"), "w") as f:
+            f.write(f"{holder.pid}\n")
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("not signalling", r.stdout)
+        self.assertIsNone(holder.poll())  # login process untouched
+        self.assertTrue(os.path.exists(os.path.join(data, "watch.lock")))
+        # Stop intent honoured: supervision off once login ends.
+        self.assertFalse(os.path.exists(os.path.join(data, "watch.pid")))
+
+    def test_restart_child_env_sanitizes_wa_home(self):
+        # 2026-12-30 incident: hook env WA_HOME=install dir passed
+        # through the watchdog restart made wa.js use the install
+        # root as its data dir. Child must get WA_DATA=<data> and
+        # no WA_HOME at all.
+        dump = os.path.join(self.tmp, "child-env.txt")
+        script = os.path.join(self.tmp, "env-restart.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/bash\n"
+                    f'env > "{dump}"\n'
+                    f'sleep 30 >/dev/null 2>&1 & echo $! > "{self.tmp}/daemon.pid"\n'
+                    f'python3 - "{self.data}" "$(cat {self.tmp}/daemon.pid)" <<\'EOF\'\n'
+                    "import json, sys\n"
+                    "data, pid = sys.argv[1], int(sys.argv[2])\n"
+                    "open(data + '/watch.lock', 'w').write(json.dumps({'pid': pid}))\n"
+                    "open(data + '/heartbeat', 'w').write(json.dumps({'pid': pid, 'connected': True}))\n"
+                    "EOF\n"
+                    "echo started\n")
+        os.chmod(script, 0o755)
+        self.supposed_dead()
+        out = self.run_wd(WA_RESTART_CMD=script)
+        self.assertEqual(out["action"], "restarted", out)
+        child_env = dict(line.split("=", 1) for line in
+                         open(dump).read().splitlines() if "=" in line)
+        self.assertNotIn("WA_HOME", child_env)
+        self.assertEqual(child_env.get("WA_DATA"), self.data)
+
+    def test_wa_js_data_dir_prefers_wa_data(self):
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        code = "console.log(require(process.argv[1]).dataDir)"
+        wa = os.path.join(ROOT, "wa.js")
+        env = {**os.environ, "WA_HOME": "/tmp/wa-install-dir",
+               "WA_DATA": "/tmp/wa-data-dir"}
+        r = subprocess.run(["node", "-e", code, wa], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "/tmp/wa-data-dir", r.stderr)
+        # Legacy WA_HOME-only still works as data dir.
+        env = {k: v for k, v in os.environ.items() if k != "WA_DATA"}
+        env["WA_HOME"] = "/tmp/wa-legacy-data"
+        r = subprocess.run(["node", "-e", code, wa], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "/tmp/wa-legacy-data", r.stderr)
+
+    def test_run_sh_start_sanitizes_env_for_daemon(self):
+        home, data = self._install()
+        with open(os.path.join(home, "wa.js"), "w") as f:
+            f.write("""
+const fs = require('fs'), path = require('path');
+const data = process.env.WA_DATA;
+fs.writeFileSync(path.join(data, 'child-env.json'), JSON.stringify(
+  {WA_HOME: process.env.WA_HOME || null, WA_DATA: data}));
+const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+const ps = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+fs.writeFileSync(path.join(data, 'watch.lock'), JSON.stringify(
+  {pid: process.pid, procStart: ps, command: 'watch'}));
+fs.writeFileSync(path.join(data, 'heartbeat'), JSON.stringify(
+  {pid: process.pid, connected: true}));
+setInterval(() => {}, 1000);
+""")
+        env = {**os.environ, "WA_HOME": home, "WA_DATA": data}
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "start"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        pid = int(open(os.path.join(data, "watch.pid")).read())
+        self.addCleanup(lambda: _kill_quiet(pid))
+        child = json.load(open(os.path.join(data, "child-env.json")))
+        self.assertIsNone(child["WA_HOME"])
+        self.assertEqual(child["WA_DATA"], data)
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    def test_non_run_sh_failed_restart_keeps_supervision(self):
+        # Daemon started without run.sh (no watch.pid), hung, and
+        # the restart fails: watchdog must preserve supposed-to-run
+        # (write watch.pid) so later polls keep supervising /
+        # alerting instead of not_supposed silence after one alert.
+        open(os.path.join(self.tmp, "FAIL"), "w").close()
+        holder = self.spawn_holder(command="watch")
+        self.write("heartbeat", {"connected": False, "pid": holder.pid,
+                                 "disconnectedSince": "2020-01-01T00:00:00Z"},
+                   age_secs=3600)
+        out = self.run_wd()
+        self.assertEqual(out["action"], "restart_failed")
+        self.assertTrue(out["alert"])
+        self.assertIsNotNone(holder.poll())
+        self.assertTrue(os.path.exists(os.path.join(self.data, "watch.pid")))
+        out = self.run_wd()  # still supervised: cooldown, not silence
+        self.assertEqual(out["action"], "cooldown")
+        self.assertEqual(self.restarts(), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,11 @@
  * received before this feature cannot be backfilled.
  *
  * Data (auth session, message store, state, rules, log) lives in
- * $WA_HOME or <tool dir>/data - local only, never commit it.
+ * $WA_DATA (legacy: $WA_HOME) or <tool dir>/data - local only,
+ * never commit it. WA_DATA wins: watchdog/hook define WA_HOME as
+ * the install dir, so honouring WA_HOME over WA_DATA pointed a
+ * watchdog-restarted daemon at the install root as its data dir
+ * (empty auth, no rules; 2026-12-30 incident).
  *
  * Safety: user's own account; unofficial protocol may trigger WhatsApp
  * risk controls - keep volume low. Rules must never promise bookings,
@@ -104,7 +108,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DIR = __dirname;
-const DATA = process.env.WA_HOME || path.join(DIR, 'data');
+const DATA = process.env.WA_DATA || process.env.WA_HOME || path.join(DIR, 'data');
 const AUTH_DIR = path.join(DATA, 'auth');
 const STORE = path.join(DATA, 'messages.jsonl');
 const STATE_FILE = path.join(DATA, 'state.json');
@@ -3684,7 +3688,7 @@ Usage:
   wa dry-run                   self-test (no login, no real send)
   wa --help                    this help
 
-Data dir: $WA_HOME or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
+Data dir: $WA_DATA (legacy $WA_HOME) or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
   notifications.jsonl, notify-retry.jsonl, notify-seq, media/, send-queue.jsonl,
   send-results.jsonl, send-cancels.jsonl, watch.lock, heartbeat, wa.log)
 Receipt ok:true = handed to the WhatsApp socket, not delivery-confirmed.
@@ -3727,7 +3731,7 @@ if (require.main === module) {
     process.exit(e.exitCode || 1); // R8 terminal-disconnect codes
   });
 }
-module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
+module.exports = { dataDir: DATA, decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    validateRules, loadRulesStrict, handleIncoming, enqueueSend,
                    cancelSend, waitSendResult, drainSendQueue, compactSendFiles,
                    acquireWatchLock, watchPid, parseLock, readLockRaw,

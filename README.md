@@ -27,7 +27,7 @@ wa --help
 ./run.sh {start|stop|status} # watch 守护的后台启停（在 wa/ 目录下）
 ```
 
-数据目录：`$WA_HOME` 或工具目录下的 `data/`（权限 0700，队列文件 0600：
+数据目录：`$WA_DATA`（旧名 `$WA_HOME`，`WA_DATA` 优先）或工具目录下的 `data/`（权限 0700，队列文件 0600：
 能写发送队列就等于能以该账号发消息）
 （`auth/` 登录态、`messages.jsonl` 消息库、`state.json` 去重与规则阶段、
 `rules.json` 规则、`notifications.jsonl` 通知队列、`notify-retry.jsonl`
@@ -149,9 +149,13 @@ msgId/seq 集合去重，不要只用「seq 大于水位」），消息类通知
 就是真停。**覆盖范围**：直接 `node wa.js watch`
 启动（不经 `run.sh`）没有 `watch.pid`，活着时靠锁做健康检查，
 但干净退出删锁后 watchdog 会当作主动停止、不会拉起；要保证
-退出/重启后自动拉起必须用 `./run.sh start`。`wa login` /
+退出/重启后自动拉起必须用 `./run.sh start`。例外：watchdog
+介入一个活着但挂死的非 `run.sh` 守护时，会先补写 `watch.pid`
+再停旧进程，拉起失败也保留监督与周期告警，不会只报一次
+`restart_failed` 就变 `not_supposed` 静默。`wa login` /
 `wa status --online` 持锁时（锁里带 `command` 字段）watchdog
-不杀、不重启、静默等待。
+不杀、不重启、静默等待；`run.sh stop` 同样查 `command`，
+非 `watch` 锁绝不发信号（只删 `watch.pid` 落实停止意图）。
 进程已死、心跳超过 5 分钟未更新或不可读（30 秒一跳，容忍
 10 跳）、或 `connected=false` 超过 10 分钟（守护内重连退避
 上限 60 秒）时，watchdog 自动重启：持有者还活着但挂死/长断线
@@ -182,7 +186,19 @@ watch 守护会写 `data/terminal-stop.json`（`login`/`status`
 不重启，标记写失败时守护把 terminal 记录进 heartbeat 兜底。
 标记在 watch 重新启动时清除、watch 成功连上后也清除。
 `run.sh stop` 同样核 pid+procStart（watch.pid 回退路径核
-cmdline），pid 被复用时绝不误杀，并清掉已死持有者的旧锁。阈值可用
+cmdline），pid 被复用时绝不误杀，并清掉已死持有者的旧锁。
+守护挂死时 JS 里的 SIGTERM 处理收不到信号，`stop` 等 5 秒
+（`WA_STOP_TERM_SECS`）后核身份再 KILL、等 5 秒
+（`WA_STOP_KILL_SECS`），确认进程真死了才打印 `stopped`
+并删锁；仍停不掉则不打印 `stopped`、exit 非零、保留
+`watch.pid`/`watch.lock`。
+**环境变量名冲突**：watchdog/hook 里 `WA_HOME`=安装目录、
+`WA_DATA`=数据目录，`wa.js` 旧版却把 `WA_HOME` 当数据目录；
+hook 环境透传给重启子进程曾让新守护把安装根目录当数据目录
+（空 auth、0 规则、锁/心跳写错位置，2026-12-30 实测）。
+现在 watchdog 重启子进程清掉 `WA_HOME` 并设 `WA_DATA`=真实
+数据目录，`run.sh` 同样净化后再起守护，`wa.js` 也改
+`WA_DATA` 优先于 `WA_HOME`，三层防透传。阈值可用
 `WA_WATCHDOG_*` 环境变量调整（见 `watchdog.py` 头注释），
 测试在 `tests/test_watchdog.py`。
 

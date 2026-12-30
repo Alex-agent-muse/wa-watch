@@ -25,6 +25,11 @@
 #
 # Env: WA_HOME (install dir, default ~/.wa), WA_DATA (default
 # $WA_HOME/data), WA_WATCHDOG (default $WA_HOME/watchdog.py).
+# NOTE: WA_HOME here is the install dir, but wa.js historically
+# took WA_HOME as its data dir - watchdog.py strips WA_HOME and
+# sets WA_DATA for its restart child, and wa.js prefers WA_DATA,
+# so this hook environment cannot point a restarted daemon at
+# the install root as its data dir.
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 

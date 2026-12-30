@@ -51,7 +51,20 @@ first poll restarts it.
 Coverage limit: a daemon started directly (`node wa.js watch`,
 no run.sh) has no watch.pid, so after a clean exit nothing marks
 it as supposed-to-run and the watchdog will not restart it; while
-it lives, the lock holder still gets health checks. A lock held
+it lives, the lock holder still gets health checks. Once the
+watchdog intervenes on a live-but-unhealthy holder it first
+writes watch.pid, so if the restart then fails supervision (and
+periodic gave-up alerts) continues instead of the daemon
+vanishing into not_supposed after one restart_failed alert.
+
+Env collision warning: here WA_HOME is the install dir and
+WA_DATA the data dir, but wa.js historically took WA_HOME as
+its data dir. The restart child therefore gets WA_DATA set to
+the real data dir and WA_HOME removed - passing the hook
+environment through verbatim started a daemon whose data dir
+was the install root (empty auth, no rules, lock/heartbeat in
+the wrong place; 2026-12-30 incident). wa.js now also prefers
+WA_DATA over WA_HOME, and run.sh sanitizes the same way. A lock held
 by `wa login` / `wa status --online` (lock carries a command
 field) is never killed or restarted over.
 
@@ -398,6 +411,21 @@ def restart(now, before):
     verify strictly: new holder identity differs from `before` and
     the fresh heartbeat belongs to the new holder."""
     if before["alive"] is True:
+        # Preserve "supposed to run" across the restart: a daemon
+        # started without run.sh has no watch.pid, so killing its
+        # hung holder and then failing to start would leave only
+        # a stale lock -> not_supposed -> one alert, then silence.
+        # run.sh start rewrites watch.pid on success anyway.
+        if not os.path.exists(p("watch.pid")):
+            try:
+                tmp = p("watch.pid.tmp")
+                with open(tmp, "w") as f:
+                    f.write(f"{before['pid']}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.rename(tmp, p("watch.pid"))
+            except Exception:
+                pass  # start may still succeed and write it
         stopped, detail = stop_holder(before)
         if not stopped:
             return False, f"could not stop hung holder: {detail}"
@@ -407,9 +435,16 @@ def restart(now, before):
         # Own session: a hook timeout killing the watchdog's
         # process group must not take the just-started daemon
         # (or the restart command still starting it) down with it.
+        # Sanitize env for the child: WA_HOME means install dir
+        # here but legacy data dir in wa.js - passing it through
+        # pointed the new daemon at the install root as its data
+        # dir. WA_DATA is the one name both sides agree on.
+        child_env = dict(os.environ)
+        child_env.pop("WA_HOME", None)
+        child_env["WA_DATA"] = DATA
         r = subprocess.run(cmd, shell=True, timeout=60,
                            capture_output=True, text=True,
-                           start_new_session=True)
+                           start_new_session=True, env=child_env)
         out = (r.stdout + r.stderr).strip()[-500:]
         rc = r.returncode
     except subprocess.TimeoutExpired:

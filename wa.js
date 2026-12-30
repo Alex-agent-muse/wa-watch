@@ -1964,10 +1964,10 @@ function attemptTimeoutMs(env = process.env) {
   return Number.isFinite(n) && n >= 5000 ? n : DEFAULT_ATTEMPT_TIMEOUT_MS;
 }
 /**
- * Benign Baileys noise: a group message we hold no session for
+ * Benign Baileys noise: a message we hold no session for
  * fails to decrypt, Baileys fires sendRetryRequest internally and
  * the server rejects it with bad-request as an unhandled
- * rejection. It costs one undecryptable group message, nothing
+ * rejection. It costs one undecryptable message, nothing
  * else - log it, do not raise a daemon_error notification on
  * every reconnect. Narrow on purpose: exact message + the
  * sendRetryRequest frame, so real bad-requests still notify.
@@ -1975,6 +1975,66 @@ function attemptTimeoutMs(env = process.env) {
 function isRetryRequestBadRequest(e) {
   return !!e && e.message === 'bad-request' &&
     typeof e.stack === 'string' && e.stack.includes('sendRetryRequest');
+}
+/**
+ * Per-attempt guard: owns the deadline timer and the dead flag.
+ * run() arms the deadline, and on ANY throw from the attempt body
+ * marks the attempt dead and clears the timer before rethrowing -
+ * otherwise a setup exception (auth state, makeWASocket) leaves a
+ * live 60s timer that fires into the NEXT, already-connected
+ * attempt and tears it down. onQr() clears the deadline: pairing
+ * wait is governed by Baileys' own QR rotation/timeout, and the
+ * 60s attempt deadline must not kill a scan in progress (re-arming
+ * on each QR did not help in practice - the default window and
+ * the QR lifetime race).
+ */
+function createAttemptGuard({ timeoutMs, onTimeout,
+                              setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  let dead = false;
+  let timer = null;
+  const clearDeadline = () => {
+    if (timer) { clearTimer(timer); timer = null; }
+  };
+  const armDeadline = () => {
+    clearDeadline();
+    timer = setTimer(() => {
+      timer = null;
+      if (dead) return;
+      dead = true; // late events from this socket are ignored
+      onTimeout();
+    }, timeoutMs);
+    if (timer && timer.unref) timer.unref();
+  };
+  return {
+    get dead() { return dead; },
+    markDead() { dead = true; clearDeadline(); },
+    armDeadline,
+    clearDeadline,
+    onQr() { clearDeadline(); },
+    async run(fn) {
+      armDeadline();
+      try { return await fn(); }
+      catch (e) { dead = true; clearDeadline(); throw e; }
+    },
+  };
+}
+/**
+ * Force-close a hung socket. Baileys' sock.ws is a wrapper with no
+ * terminate() of its own; the raw ws WebSocket is sock.ws.socket.
+ * Fall back to sock.end() when the raw socket is not reachable.
+ * Returns which path was taken, for the log line.
+ */
+function terminateHungSocket(sock) {
+  const raw = sock && sock.ws && sock.ws.socket;
+  if (raw && typeof raw.terminate === 'function') {
+    raw.terminate();
+    return 'ws.socket.terminate';
+  }
+  if (sock && typeof sock.end === 'function') {
+    sock.end(undefined);
+    return 'sock.end';
+  }
+  return null;
 }
 /**
  * Connect with in-daemon reconnect: transient failures back off
@@ -2018,32 +2078,26 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
     };
     async function attempt() {
       // Deadline covers setup too: a hung auth/version fetch must
-      // not wedge the daemon before a socket even exists.
-      let dead = false;
+      // not wedge the daemon before a socket even exists. The
+      // guard clears the timer if the attempt body throws, so a
+      // stale deadline can never fire into a later attempt.
       let sock = null;
-      let deadlineTimer = null;
       const timeoutMs = attemptTimeoutMs();
-      const clearDeadline = () => {
-        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
-      };
-      const armDeadline = () => {
-        clearDeadline();
-        deadlineTimer = setTimeout(() => {
-          if (dead) return;
-          dead = true; // late events from this socket are ignored
+      const guard = createAttemptGuard({
+        timeoutMs,
+        onTimeout: () => {
           const why = `connect attempt produced no open/close within ${timeoutMs}ms, terminating hung socket`;
           log(why);
           alerter.recordFailure(why);
           if (onSock) onSock(null, false);
-          try {
-            if (sock && sock.ws && sock.ws.terminate) sock.ws.terminate();
-            else if (sock) sock.end(undefined);
-          } catch (e) { /* already gone */ }
+          let how = null;
+          try { how = terminateHungSocket(sock); }
+          catch (e) { /* already gone */ }
+          log(`hung socket termination via ${how || 'no socket to terminate'}`);
           scheduleRetry(why);
-        }, timeoutMs);
-        if (deadlineTimer.unref) deadlineTimer.unref();
-      };
-      armDeadline();
+        },
+      });
+      return guard.run(async () => {
       const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       let version;
       try {
@@ -2053,16 +2107,16 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
             () => rej(new Error('version fetch timeout')), 10000)),
         ]));
       } catch (e) { /* default version */ }
-      if (dead) return; // deadline fired during setup; retry already queued
+      if (guard.dead) return; // deadline fired during setup; retry already queued
       sock = makeWASocket({ auth: authState, version, printQRInTerminal: false,
                             connectTimeoutMs: 20000 });
       sock.ev.on('creds.update', saveCreds);
       sock.ev.on('connection.update', async (u) => {
-        if (dead) return;
+        if (guard.dead) return;
         try {
           const { connection, lastDisconnect, qr } = u;
           if (qr) {
-            armDeadline(); // pairing in progress: fresh QR, fresh window
+            guard.onQr(); // pairing: QR rotation governs, deadline off
             log('QR ready: WhatsApp > Settings > Linked devices > Link a device, scan:');
             qrcodeTerminal.generate(qr, { small: true });
             try {
@@ -2071,7 +2125,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
             } catch (e) { log(`QR PNG save failed: ${e.message}`); }
           }
           if (connection === 'open') {
-            clearDeadline();
+            guard.clearDeadline();
             connectedAt = Date.now();
             if (terminalMarker) clearTerminalStop(); // connected: superseded
             streak500 = 0; first500At = null;
@@ -2088,8 +2142,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
             if (!settled) { settled = true; resolve(sock); }
           }
           if (connection === 'close') {
-            dead = true; // duplicate close events must not double-retry
-            clearDeadline();
+            guard.markDead(); // duplicate close must not double-retry
             if (onSock) onSock(null, false);
             if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
             backoffMs = backoffAfterStable(backoffMs, connectedAt, Date.now());
@@ -2144,11 +2197,12 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
       });
       if (onMessage) {
         sock.ev.on('messages.upsert', ({ messages, type }) => {
-          if (dead || type !== 'notify') return;
+          if (guard.dead || type !== 'notify') return;
           Promise.resolve(onMessage(sock, messages))
             .catch((e) => log(`message handling error: ${e.stack || e.message}`));
         });
       }
+      });
     }
     attempt().catch((e) => {
       alerter.recordFailure(`initial attempt failed: ${e.message}`);
@@ -2408,10 +2462,10 @@ async function cmdWatch() {
   // A stray rejection must not kill the daemon (P0-3): log + notify.
   process.on('unhandledRejection', (e) => {
     if (isRetryRequestBadRequest(e)) {
-      // Group message with no session: Baileys' internal retry
+      // Message with no session: Baileys' internal retry
       // request was rejected. One undecryptable message, daemon
       // unaffected - log only, no daemon_error spam per reconnect.
-      log('ignored sendRetryRequest bad-request (group message without session)');
+      log('ignored sendRetryRequest bad-request (message without session, retry request rejected)');
       return;
     }
     log(`unhandledRejection (daemon stays up): ${(e && e.stack) || e}`);
@@ -3226,6 +3280,38 @@ async function cmdDryRun() {
         isRetryRequestBadRequest(sendErr) === false &&
         isRetryRequestBadRequest(new Error('boom')) === false &&
         isRetryRequestBadRequest(null) === false);
+  {
+    // Guard: a throw after arming must clear the timer and mark
+    // dead, so the stale deadline cannot fire into the next attempt.
+    let cb = null; let cleared = 0; let timeouts = 0;
+    const fakeSet = (fn) => { cb = fn; return { unref() {} }; };
+    const fakeClear = () => { cleared++; cb = null; };
+    const g1 = createAttemptGuard({ timeoutMs: 60000,
+      onTimeout: () => { timeouts++; }, setTimer: fakeSet, clearTimer: fakeClear });
+    let threw = false; let staleCb = null;
+    try { await g1.run(async () => { staleCb = cb; throw new Error('setup boom'); }); }
+    catch (e) { threw = e.message === 'setup boom'; }
+    staleCb(); // even if the cleared timer somehow still fires
+    check('attempt guard: throw clears deadline, marks dead, stale timer is inert',
+          threw && cleared >= 1 && g1.dead === true && timeouts === 0);
+    // Guard: QR appearance clears the deadline (pairing wait).
+    cb = null; cleared = 0; timeouts = 0;
+    const g2 = createAttemptGuard({ timeoutMs: 60000,
+      onTimeout: () => { timeouts++; }, setTimer: fakeSet, clearTimer: fakeClear });
+    const p2 = g2.run(async () => { g2.onQr(); return 'paired-wait'; });
+    check('attempt guard: QR clears deadline',
+          (await p2) === 'paired-wait' && cleared >= 1 && g2.dead === false);
+    check('attempt guard: no live deadline callback after QR', cb === null && timeouts === 0);
+    // Terminate: raw ws socket preferred, sock.end fallback.
+    let terminated = 0; let ended = 0;
+    const how1 = terminateHungSocket({ ws: { socket: { terminate() { terminated++; } } },
+                                       end() { ended++; } });
+    const how2 = terminateHungSocket({ ws: {}, end() { ended++; } });
+    const how3 = terminateHungSocket(null);
+    check('terminateHungSocket prefers ws.socket.terminate, falls back to sock.end',
+          how1 === 'ws.socket.terminate' && terminated === 1 &&
+          how2 === 'sock.end' && ended === 1 && how3 === null);
+  }
   alerter.recordFailure('blip');
   alerter.recordSuccess();
   alerter.recordStable(Date.now() + 61000);

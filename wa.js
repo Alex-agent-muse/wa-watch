@@ -1947,6 +1947,35 @@ function createConnectionAlerter({ threshold = 3, notifyFn = notify,
     get alerted() { return alerted; },
   };
 }
+
+/**
+ * Connect-attempt deadline: Baileys' connectTimeoutMs only bounds
+ * the WebSocket open. A handshake that stalls after that (seen
+ * 2026-12-30: 428 drop, in-daemon reconnect hung, watchdog restart
+ * hung the same way, only a manual restart recovered) emits
+ * neither 'open' nor 'close', so without our own deadline the
+ * daemon sits disconnected forever. Each attempt must produce
+ * open/close (or a fresh QR while pairing) within the deadline or
+ * it is terminated and retried with backoff.
+ */
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 60000;
+function attemptTimeoutMs(env = process.env) {
+  const n = Number(env.WA_CONNECT_ATTEMPT_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 5000 ? n : DEFAULT_ATTEMPT_TIMEOUT_MS;
+}
+/**
+ * Benign Baileys noise: a group message we hold no session for
+ * fails to decrypt, Baileys fires sendRetryRequest internally and
+ * the server rejects it with bad-request as an unhandled
+ * rejection. It costs one undecryptable group message, nothing
+ * else - log it, do not raise a daemon_error notification on
+ * every reconnect. Narrow on purpose: exact message + the
+ * sendRetryRequest frame, so real bad-requests still notify.
+ */
+function isRetryRequestBadRequest(e) {
+  return !!e && e.message === 'bad-request' &&
+    typeof e.stack === 'string' && e.stack.includes('sendRetryRequest');
+}
 /**
  * Connect with in-daemon reconnect: transient failures back off
  * (2s..60s, reset only after 60s stable - N9) and retry; terminal
@@ -1972,25 +2001,68 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let retryTimer = null;
     const scheduleRetry = (why, immediate = false) => {
+      if (retryTimer) return; // one pending retry, never two attempts
       const wait = immediate ? 0 : backoffMs;
       if (!immediate) backoffMs = Math.min(backoffMs * 2, 60000);
       log(`reconnecting in ${wait}ms (${why})`);
-      setTimeout(() => { attempt().catch((e) => {
-        alerter.recordFailure(`attempt failed: ${e.message}`);
-        scheduleRetry(`attempt failed: ${e.message}`);
-      }); }, wait);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        attempt().catch((e) => {
+          alerter.recordFailure(`attempt failed: ${e.message}`);
+          scheduleRetry(`attempt failed: ${e.message}`);
+        });
+      }, wait);
+      if (retryTimer.unref) retryTimer.unref();
     };
     async function attempt() {
+      // Deadline covers setup too: a hung auth/version fetch must
+      // not wedge the daemon before a socket even exists.
+      let dead = false;
+      let sock = null;
+      let deadlineTimer = null;
+      const timeoutMs = attemptTimeoutMs();
+      const clearDeadline = () => {
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+      };
+      const armDeadline = () => {
+        clearDeadline();
+        deadlineTimer = setTimeout(() => {
+          if (dead) return;
+          dead = true; // late events from this socket are ignored
+          const why = `connect attempt produced no open/close within ${timeoutMs}ms, terminating hung socket`;
+          log(why);
+          alerter.recordFailure(why);
+          if (onSock) onSock(null, false);
+          try {
+            if (sock && sock.ws && sock.ws.terminate) sock.ws.terminate();
+            else if (sock) sock.end(undefined);
+          } catch (e) { /* already gone */ }
+          scheduleRetry(why);
+        }, timeoutMs);
+        if (deadlineTimer.unref) deadlineTimer.unref();
+      };
+      armDeadline();
       const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       let version;
-      try { ({ version } = await fetchLatestBaileysVersion()); } catch (e) { /* default */ }
-      const sock = makeWASocket({ auth: authState, version, printQRInTerminal: false });
+      try {
+        ({ version } = await Promise.race([
+          fetchLatestBaileysVersion(),
+          new Promise((_, rej) => setTimeout(
+            () => rej(new Error('version fetch timeout')), 10000)),
+        ]));
+      } catch (e) { /* default version */ }
+      if (dead) return; // deadline fired during setup; retry already queued
+      sock = makeWASocket({ auth: authState, version, printQRInTerminal: false,
+                            connectTimeoutMs: 20000 });
       sock.ev.on('creds.update', saveCreds);
       sock.ev.on('connection.update', async (u) => {
+        if (dead) return;
         try {
           const { connection, lastDisconnect, qr } = u;
           if (qr) {
+            armDeadline(); // pairing in progress: fresh QR, fresh window
             log('QR ready: WhatsApp > Settings > Linked devices > Link a device, scan:');
             qrcodeTerminal.generate(qr, { small: true });
             try {
@@ -1999,6 +2071,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
             } catch (e) { log(`QR PNG save failed: ${e.message}`); }
           }
           if (connection === 'open') {
+            clearDeadline();
             connectedAt = Date.now();
             if (terminalMarker) clearTerminalStop(); // connected: superseded
             streak500 = 0; first500At = null;
@@ -2015,6 +2088,8 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
             if (!settled) { settled = true; resolve(sock); }
           }
           if (connection === 'close') {
+            dead = true; // duplicate close events must not double-retry
+            clearDeadline();
             if (onSock) onSock(null, false);
             if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
             backoffMs = backoffAfterStable(backoffMs, connectedAt, Date.now());
@@ -2069,7 +2144,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
       });
       if (onMessage) {
         sock.ev.on('messages.upsert', ({ messages, type }) => {
-          if (type !== 'notify') return;
+          if (dead || type !== 'notify') return;
           Promise.resolve(onMessage(sock, messages))
             .catch((e) => log(`message handling error: ${e.stack || e.message}`));
         });
@@ -2332,6 +2407,13 @@ async function cmdWatch() {
   process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   // A stray rejection must not kill the daemon (P0-3): log + notify.
   process.on('unhandledRejection', (e) => {
+    if (isRetryRequestBadRequest(e)) {
+      // Group message with no session: Baileys' internal retry
+      // request was rejected. One undecryptable message, daemon
+      // unaffected - log only, no daemon_error spam per reconnect.
+      log('ignored sendRetryRequest bad-request (group message without session)');
+      return;
+    }
     log(`unhandledRejection (daemon stays up): ${(e && e.stack) || e}`);
     notify({ type: 'daemon_error', text: `wa watch 内部异常（守护进程继续运行）：${(e && e.message) || e}` });
   });
@@ -3128,6 +3210,22 @@ async function cmdDryRun() {
   check('N10 stable recovery sends connection_restored + clears',
         alertLog.length === 2 && alertLog[1] === 'connection_restored' &&
         alerter.consecutive === 0);
+
+  console.log('\n-- reconnect hang deadline + bad-request noise --');
+  check('attempt deadline default 60s, env override, junk falls back',
+        attemptTimeoutMs({}) === 60000 &&
+        attemptTimeoutMs({ WA_CONNECT_ATTEMPT_TIMEOUT_MS: '15000' }) === 15000 &&
+        attemptTimeoutMs({ WA_CONNECT_ATTEMPT_TIMEOUT_MS: 'junk' }) === 60000 &&
+        attemptTimeoutMs({ WA_CONNECT_ATTEMPT_TIMEOUT_MS: '100' }) === 60000);
+  const retryErr = new Error('bad-request');
+  retryErr.stack = 'Error: bad-request\n    at async sendRetryRequest (messages-recv.js:100:27)';
+  const sendErr = new Error('bad-request');
+  sendErr.stack = 'Error: bad-request\n    at async relayMessage (messages-send.js:288:9)';
+  check('sendRetryRequest bad-request is benign noise, other bad-requests are not',
+        isRetryRequestBadRequest(retryErr) === true &&
+        isRetryRequestBadRequest(sendErr) === false &&
+        isRetryRequestBadRequest(new Error('boom')) === false &&
+        isRetryRequestBadRequest(null) === false);
   alerter.recordFailure('blip');
   alerter.recordSuccess();
   alerter.recordStable(Date.now() + 61000);

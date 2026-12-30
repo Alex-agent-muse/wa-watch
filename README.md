@@ -201,6 +201,16 @@ hook 环境透传给重启子进程曾让新守护把安装根目录当数据目
 `WA_DATA` 优先于 `WA_HOME`，三层防透传。阈值可用
 `WA_WATCHDOG_*` 环境变量调整（见 `watchdog.py` 头注释），
 测试在 `tests/test_watchdog.py`。
+**重连挂死**：Baileys 的 `connectTimeoutMs` 只管 WebSocket
+打开，握手在那之后挂住时既不 open 也不 close，守护内重连和
+watchdog 拉起都会无限等（2026-12-30 两次实证，靠手动重启
+恢复）。现在每次连接尝试有总期限（默认 60 秒，
+`WA_CONNECT_ATTEMPT_TIMEOUT_MS` 可调，下限 5 秒），期限内没
+open/close（扫码配对时新 QR 刷新期限）就终止挂死 socket、
+按退避重试，旧 socket 的迟到事件忽略、重试只排一个。
+群消息无 session 解密失败时 Baileys 内部 `sendRetryRequest`
+被服务器以 bad-request 拒绝，只记日志、不再每次重连发一条
+`daemon_error` 通知；其它 bad-request 照常通知。
 
 ## 安全边界
 

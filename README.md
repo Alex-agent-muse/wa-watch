@@ -137,12 +137,23 @@ msgId/seq 集合去重，不要只用「seq 大于水位」），消息类通知
 规则，错误写进通知队列（`rule_error`），单条消息命中坏正则时通知里
 带 `ruleErrors`。
 守护进程每 30 秒写 `data/heartbeat`（含 `connected`/
-`lastConnectedAt`/`disconnectedSince`）；hook 应检查心跳：以
-`data/watch.lock` 是否存在判断 watch 本应在运行（run.sh、直接
-`node wa.js watch`、systemd 启动都适用，干净停止会删锁），锁持有
-进程已死、心跳超过 5 分钟未更新、或 `connected=false` 超过 5 分钟，
-都要告警唤醒（示例见 `examples/wa-notify-watch.sh`，水位机制与
-心跳告警互不破坏，同一事件只告警一次）。
+`lastConnectedAt`/`disconnectedSince`）。`watchdog.py` 由 hook
+每轮轮询调用（示例见 `examples/wa-notify-watch.sh`，约 90 秒一轮，
+无异常静默零 token）：以 `data/watch.pid` 是否存在（`run.sh start`
+写、`run.sh stop` 删）或 `watch.lock` 持有者判断 watch 本应在
+运行——不能只看锁，干净退出的守护会删锁，只看锁会把「已死」
+误判成「主动停止」（2026-12-29 守护断线后退出、无人发现约
+21 小时的事故即源于此）。进程已死、心跳超过 5 分钟未更新（30 秒
+一跳，容忍 10 跳）、或 `connected=false` 超过 10 分钟（守护内
+重连退避上限 60 秒）时，watchdog 自动用 `run.sh start` 拉起并
+验证新心跳；重启冷却 5 分钟、每小时最多 3 次防自旋，单次自愈
+成功静默，重启失败/反复断开/达上限才告警唤醒，同一事件只告警
+一次。VM 重启后 `watch.pid` 还在、进程不在，首轮轮询即自动拉起。
+终端停止（401 登出/403/440 被顶/连续 500/规则文件坏）守护会写
+`data/terminal-stop.json`，watchdog 只告警、绝不自动重启，避免
+与另一会话互踢或反复撞已登出/受限账号；手动重新启动或连上后
+标记自动清除。阈值可用 `WA_WATCHDOG_*` 环境变量调整（见
+`watchdog.py` 头注释），测试在 `tests/test_watchdog.py`。
 
 ## 安全边界
 

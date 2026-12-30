@@ -120,6 +120,7 @@ const CHECK_QUEUE = path.join(DATA, 'check-queue.jsonl');
 const CHECK_RESULTS = path.join(DATA, 'check-results.jsonl');
 const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
+const TERMINAL_FILE = path.join(DATA, 'terminal-stop.json');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
 const LID_MAP_FILE = path.join(DATA, 'lid-map.json');
 const MEDIA_DIR = process.env.WA_MEDIA_DIR || path.join(DATA, 'media');
@@ -569,6 +570,22 @@ function heartbeatAgeMs(file = HEARTBEAT_FILE, now = Date.now()) {
 function isHeartbeatStale(file = HEARTBEAT_FILE, maxAgeMs = 5 * 60 * 1000,
                           now = Date.now()) {
   return heartbeatAgeMs(file, now) > maxAgeMs;
+}
+// Terminal-stop marker for watchdog.py: a daemon that stops on
+// purpose (401/403/440/repeated 500/bad rules) must NOT be
+// auto-restarted - restarting fights another session or hammers a
+// logged-out/banned account. Cleared on watch start and on connect.
+function writeTerminalStop(info = {}, file = TERMINAL_FILE) {
+  ensureData();
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify({
+    at: ts(), pid: process.pid, alert: info.alert || null,
+    code: info.code ?? null, reason: info.reason || null,
+  }) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+function clearTerminalStop(file = TERMINAL_FILE) {
+  try { fs.unlinkSync(file); } catch (e) { /* already gone */ }
 }
 
 // ---------- watch process lock (P0-1, N11) ----------
@@ -1969,6 +1986,9 @@ async function connect({ onMessage, onSock } = {}) {
             const cls = classifyDisconnect(code, streak500, first500At ? Date.now()-first500At : 0);
             if (cls.action === 'stop') {
               log(`terminal disconnect: ${cls.reason}`);
+              try { writeTerminalStop({ alert: cls.alert, code,
+                                        reason: cls.reason }); }
+              catch (e) { log(`terminal marker write failed: ${e.message}`); }
               notify({ type: cls.alert, text: `WhatsApp 连接终止：${cls.reason}` });
               if (!settled) {
                 settled = true;
@@ -2278,9 +2298,12 @@ async function cmdWatch() {
   });
 
   // N8: unparseable rules.json refuses startup (loud, not 0 rules).
+  clearTerminalStop(); // fresh start supersedes an old terminal stop
   const { rules, error: rulesError } = loadRulesStrict();
   if (rulesError) {
     log(`RULES ERROR, refusing to start: ${rulesError}`);
+    try { writeTerminalStop({ alert: 'rule_error', reason: rulesError }); }
+    catch (e) { /* notify below is the alert path */ }
     notify({ type: 'rule_error',
              text: `rules.json 解析失败，watch 拒绝启动：${rulesError}` });
     cleanup();
@@ -2907,6 +2930,14 @@ async function cmdDryRun() {
     check('N4 fresh heartbeat is not stale', !isHeartbeatStale(hb));
     check('N4 old heartbeat is stale',
           isHeartbeatStale(hb, 5 * 60 * 1000, Date.now() + 6 * 60 * 1000));
+    const term = path.join(tmp4, 'terminal-stop.json');
+    writeTerminalStop({ alert: 'logged_out', code: 401,
+                        reason: 'test' }, term);
+    const termRec = JSON.parse(fs.readFileSync(term, 'utf8'));
+    check('watchdog terminal marker written',
+          termRec.alert === 'logged_out' && termRec.code === 401 && !!termRec.at);
+    clearTerminalStop(term);
+    check('watchdog terminal marker cleared', !fs.existsSync(term));
   } finally { fs.rmSync(tmp4, { recursive: true, force: true }); }
 
   console.log('\n-- N6: notify-only stage does not auto-advance --');
@@ -3637,6 +3668,7 @@ module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    notifyTo, retryPendingNotifications, reconcileNotifications,
                    pendingNotifyMsgIds, createReceiptHaltState,
                    writeHeartbeat, isHeartbeatStale, confirmPendingStage,
+                   writeTerminalStop, clearTerminalStop,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
                    backoffAfterStable,

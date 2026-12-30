@@ -3,11 +3,16 @@
 # + daemon watchdog. Poll every ~90s from a hook.
 # - New queue entries past the watermark -> wake with them as payload.
 # - watchdog.py checks heartbeat/process health each poll: daemon
-#   dead, heartbeat >5 min stale, or connected=false >10 min ->
-#   auto-restart via run.sh (cooldown 5 min, max 3/hour). A single
-#   clean self-heal stays silent; restart failure, repeated
-#   flapping, give-up, or a terminal stop (logged out / forbidden /
-#   replaced - never auto-restarted) wakes once per episode.
+#   dead, heartbeat >5 min stale/unreadable, or connected=false
+#   >10 min -> auto-restart (a live-but-hung holder is stopped
+#   first; run.sh start alone is a no-op while a holder lives).
+#   Cooldown 5 min, max 3/hour, then gave-up backoff with periodic
+#   re-alerts. A single clean self-heal stays silent; restart
+#   failure, repeated flapping, give-up, or a terminal stop
+#   (logged out / forbidden / replaced - never auto-restarted)
+#   wakes, and terminal/gave-up re-wake every few hours while the
+#   condition persists. A missing watchdog.py also alerts (once,
+#   deduped) instead of silently disabling supervision.
 # - "Supposed to be running" = data/watch.pid exists (run.sh start)
 #   or a watch.lock holder; run.sh stop clears both. After a VM
 #   reboot watch.pid survives, so the first poll restarts the daemon.
@@ -28,11 +33,11 @@ WATCHDOG="${WA_WATCHDOG:-$WA_HOME/watchdog.py}"
 # the queue, so notifications it writes on startup are not missed
 # until the next poll. A watchdog failure must not break queue
 # screening - it degrades to an alert payload instead.
-wd='{"action":"missing","alert":false}'
+wd='{"action":"missing","alert":true,"alert_key":"watchdog_missing","reason":"watchdog.py not found; daemon supervision is OFF"}'
 if [ -f "$WATCHDOG" ]; then
   wd=$(WA_HOME="$WA_HOME" WA_DATA="$DATA_DIR" \
        timeout 90 python3 "$WATCHDOG" 2>/dev/null) \
-    || wd='{"action":"watchdog_failed","alert":true,"reason":"watchdog.py exited non-zero or timed out"}'
+    || wd='{"action":"watchdog_failed","alert":true,"alert_key":"watchdog_failed","reason":"watchdog.py exited non-zero or timed out"}'
 fi
 
 out=$(python3 - "$QUEUE" "$WATERMARK" "$wd" <<'PYEOF'
@@ -69,15 +74,20 @@ PYEOF
 
 count=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["new_count"])')
 wd_alert=$(printf '%s' "$out" | python3 -c 'import json,sys; print(1 if json.load(sys.stdin).get("watchdog",{}).get("alert") else 0)')
-# watchdog.py dedupes its own alerts; this marker dedupes the
-# synthetic watchdog_failed alert so a broken watchdog wakes once.
+# watchdog.py dedupes/periodically re-alerts its own alerts; this
+# marker dedupes synthetic alerts (missing/failed watchdog, state
+# unreadable) that watchdog.py itself cannot dedupe. Dedupe on the
+# stable alert_key, not the whole JSON (ages/timestamps vary per
+# poll and would defeat dedupe). The marker clears on the first
+# non-alert poll, so watchdog.py periodic re-alerts still wake.
 WD_MARKER="$DATA_DIR/watchdog-hook-alerted"
+wd_key=$(printf '%s' "$wd" | python3 -c 'import json,sys; w=json.load(sys.stdin); print(w.get("alert_key") or (str(w.get("action")) + ":" + str(w.get("reason"))))' 2>/dev/null || echo unparsed)
 if [ "$wd_alert" = "1" ]; then
   if [ "$count" -eq 0 ] && [ -f "$WD_MARKER" ] \
-     && [ "$(cat "$WD_MARKER")" = "$wd" ]; then
+     && [ "$(cat "$WD_MARKER")" = "$wd_key" ]; then
     wd_alert=0
   else
-    printf '%s' "$wd" > "$WD_MARKER"
+    printf '%s' "$wd_key" > "$WD_MARKER"
   fi
 else
   rm -f "$WD_MARKER"

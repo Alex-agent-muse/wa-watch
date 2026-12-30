@@ -29,6 +29,7 @@ class WatchdogTest(unittest.TestCase):
         with open(self.fake, "w") as f:
             f.write(f"""#!/bin/bash
 echo restart >> "{self.restart_log}"
+python3 -c "import json,sys; print(len(json.load(open(sys.argv[1])).get('restarts',[])))" "{self.data}/watchdog-state.json" >> "{self.tmp}/intent.log" 2>/dev/null || echo none >> "{self.tmp}/intent.log"
 if [ -f "{self.tmp}/FAIL" ]; then echo "boom" >&2; exit 1; fi
 sleep 30 >/dev/null 2>&1 & echo $! > "{self.tmp}/daemon.pid"
 python3 - "{self.data}" "$(cat {self.tmp}/daemon.pid)" <<'PY'
@@ -75,6 +76,19 @@ echo started
             return len(open(self.restart_log).read().splitlines())
         except FileNotFoundError:
             return 0
+
+    def proc_start(self, pid):
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[19].decode()
+
+    def spawn_holder(self, command=None, lock_age=3600):
+        proc = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        lock = {"pid": proc.pid, "procStart": self.proc_start(proc.pid)}
+        if command:
+            lock["command"] = command
+        self.write("watch.lock", lock, age_secs=lock_age)
+        return proc
 
     def supposed_dead(self, hb_age=3600):
         self.write("watch.pid", "999999\n", age_secs=3600)
@@ -148,6 +162,8 @@ echo started
         out = self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
         self.assertEqual(out["action"], "gave_up")
         self.assertTrue(out["alert"])
+        # Gave-up backs off: further polls neither restart nor
+        # re-alert until the re-alert interval, even with cooldown 0.
         out = self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
         self.assertEqual(out["action"], "gave_up")
         self.assertFalse(out["alert"])
@@ -161,12 +177,184 @@ echo started
                      if n.startswith("watchdog-state.json.corrupt-")]
         self.assertEqual(len(preserved), 1)
 
-    def test_corrupt_heartbeat_counts_stale(self):
-        self.write("watch.pid", f"{os.getpid()}\n", age_secs=3600)
-        self.write("watch.lock", {"pid": os.getpid()}, age_secs=3600)
+    def test_stale_corrupt_heartbeat_restarts(self):
+        holder = self.spawn_holder()
+        self.write("watch.pid", f"{holder.pid}\n", age_secs=3600)
         self.write("heartbeat", "{broken", age_secs=3600)
         out = self.run_wd()
         self.assertEqual(out["action"], "restarted")
+
+
+    # --- review round: hung holder, marker/state read errors,
+    # --- periodic re-alert, gave-up backoff, grace, hook, run.sh
+
+    def test_hung_live_holder_is_stopped_and_replaced(self):
+        holder = self.spawn_holder()
+        self.write("watch.pid", f"{holder.pid}\n", age_secs=3600)
+        self.write("heartbeat", {"connected": False, "pid": holder.pid,
+                                 "disconnectedSince": "2020-01-01T00:00:00Z"},
+                   age_secs=3600)
+        out = self.run_wd()
+        self.assertEqual(out["action"], "restarted")
+        self.assertIsNotNone(holder.poll())  # old holder was stopped
+        self.assertEqual(self.restarts(), 1)
+
+    def test_already_running_restart_is_not_success(self):
+        # Blocker: run.sh start is a no-op while a holder lives and
+        # exits 0 saying "already running". That must not verify.
+        holder = self.spawn_holder()
+        self.write("watch.pid", f"{holder.pid}\n", age_secs=3600)
+        self.write("heartbeat", {"connected": False, "pid": holder.pid,
+                                 "disconnectedSince": "2020-01-01T00:00:00Z"},
+                   age_secs=3600)
+        noop = os.path.join(self.tmp, "noop-restart.sh")
+        with open(noop, "w") as f:
+            f.write("#!/bin/bash\necho 'already running'\n")
+        os.chmod(noop, 0o755)
+        out = self.run_wd(WA_RESTART_CMD=noop)
+        self.assertEqual(out["action"], "restart_failed")
+        self.assertTrue(out["alert"])
+        self.assertIsNotNone(holder.poll())  # hung holder was stopped
+
+    def test_restart_intent_persisted_before_restart_runs(self):
+        self.supposed_dead()
+        out = self.run_wd()
+        self.assertEqual(out["action"], "restarted")
+        intent = open(os.path.join(self.tmp, "intent.log")).read().split()
+        self.assertEqual(intent, ["1"])  # state already had the restart
+
+    def test_unreadable_terminal_marker_never_restarts(self):
+        self.supposed_dead()
+        self.write("terminal-stop.json", "{corrupt")
+        out = self.run_wd()
+        self.assertEqual(out["action"], "terminal_unknown")
+        self.assertTrue(out["alert"])
+        out = self.run_wd()
+        self.assertFalse(out["alert"])  # deduped within interval
+        out = self.run_wd(WA_WATCHDOG_REALERT_SECS="0")
+        self.assertTrue(out["alert"])  # periodic re-alert
+        self.assertEqual(self.restarts(), 0)
+
+    def test_terminal_in_heartbeat_never_restarts(self):
+        self.supposed_dead()
+        self.write("heartbeat", {"connected": False, "terminal": True,
+                                 "terminalAlert": "logged_out",
+                                 "at": "2026-01-01T00:00:00Z"}, age_secs=3600)
+        out = self.run_wd()
+        self.assertEqual(out["action"], "terminal")
+        self.assertEqual(self.restarts(), 0)
+
+    def test_terminal_realerts_periodically(self):
+        self.supposed_dead()
+        self.write("terminal-stop.json",
+                   {"at": "2026-01-01T00:00:00Z", "alert": "logged_out"})
+        self.assertTrue(self.run_wd()["alert"])
+        self.assertFalse(self.run_wd()["alert"])
+        self.assertTrue(self.run_wd(WA_WATCHDOG_REALERT_SECS="0")["alert"])
+
+    def test_gave_up_probe_after_backoff_failure_rebacks_off(self):
+        open(os.path.join(self.tmp, "FAIL"), "w").close()
+        self.supposed_dead()
+        for _ in range(3):
+            self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
+        out = self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
+        self.assertEqual(out["action"], "gave_up")
+        # Simulate backoff expiry: one probe restart is allowed,
+        # its failure re-enters gave-up instead of hourly retries.
+        state_path = os.path.join(self.data, "watchdog-state.json")
+        state = json.load(open(state_path))
+        state["backoff_until"] = time.time() - 1
+        state["restarts"] = [time.time() - 7200] * 3
+        json.dump(state, open(state_path, "w"))
+        out = self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
+        self.assertEqual(out["action"], "gave_up")
+        self.assertTrue(out["alert"])
+        self.assertEqual(self.restarts(), 4)  # exactly one probe
+        out = self.run_wd(WA_WATCHDOG_COOLDOWN_SECS="0")
+        self.assertEqual(out["action"], "gave_up")
+        self.assertEqual(self.restarts(), 4)  # backed off again
+
+    def test_state_io_error_preserves_state_and_blocks_restart(self):
+        self.supposed_dead()
+        os.makedirs(os.path.join(self.data, "watchdog-state.json"))
+        out = self.run_wd()
+        self.assertEqual(out["action"], "state_unreadable")
+        self.assertTrue(out["alert"])
+        self.assertEqual(self.restarts(), 0)
+        # Not moved aside / reset: the directory is still there.
+        self.assertTrue(os.path.isdir(
+            os.path.join(self.data, "watchdog-state.json")))
+
+    def test_startup_grace_applies_to_live_holder(self):
+        holder = self.spawn_holder(lock_age=0)
+        self.write("watch.pid", f"{holder.pid}\n")
+        self.write("heartbeat", {"connected": False}, age_secs=3600)
+        out = self.run_wd(WA_WATCHDOG_GRACE_SECS="120")
+        self.assertEqual(out["action"], "starting")
+        self.assertFalse(out["alert"])
+        self.assertIsNone(holder.poll())  # not killed
+        self.assertEqual(self.restarts(), 0)
+
+    def test_login_lock_holder_never_killed(self):
+        holder = self.spawn_holder(command="login")
+        self.write("heartbeat", {"connected": False}, age_secs=3600)
+        out = self.run_wd()
+        self.assertEqual(out["action"], "session_busy")
+        self.assertFalse(out["alert"])
+        self.assertIsNone(holder.poll())
+        self.assertEqual(self.restarts(), 0)
+
+    def test_fresh_corrupt_heartbeat_restarts(self):
+        holder = self.spawn_holder()
+        self.write("watch.pid", f"{holder.pid}\n", age_secs=3600)
+        self.write("heartbeat", "{broken")  # fresh mtime, unreadable
+        out = self.run_wd()
+        self.assertEqual(out["action"], "restarted")
+
+    def test_hook_missing_watchdog_alerts_once(self):
+        stub = os.path.join(self.tmp, "hook-runtime.sh")
+        with open(stub, "w") as f:
+            f.write('wake() { echo "WAKE $1"; }\n'
+                    'silent() { echo "SILENT $1"; }\n'
+                    'log() { :; }\n')
+        env = {**os.environ, "HATCH_HOOK_RUNTIME": stub,
+               "WA_HOME": self.tmp, "WA_DATA": self.data}
+        script = os.path.join(ROOT, "examples", "wa-notify-watch.sh")
+        r1 = subprocess.run(["bash", script], env=env,
+                            capture_output=True, text=True, timeout=30)
+        self.assertIn("WAKE", r1.stdout, r1.stderr)
+        r2 = subprocess.run(["bash", script], env=env,
+                            capture_output=True, text=True, timeout=30)
+        self.assertIn("SILENT", r2.stdout, r2.stderr)
+
+    def test_run_sh_stop_does_not_kill_reused_pid(self):
+        import shutil
+        home = os.path.join(self.tmp, "install")
+        os.makedirs(os.path.join(home, "data"))
+        shutil.copy(os.path.join(ROOT, "run.sh"), home)
+        victim = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: victim.poll() is None and victim.kill())
+        # Lock records a procStart that does not match the live
+        # process: pid was reused, stop must not signal it.
+        with open(os.path.join(home, "data", "watch.lock"), "w") as f:
+            json.dump({"pid": victim.pid, "procStart": "1"}, f)
+        with open(os.path.join(home, "data", "watch.pid"), "w") as f:
+            f.write(f"{victim.pid}\n")
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(victim.poll())
+        self.assertFalse(os.path.exists(
+            os.path.join(home, "data", "watch.pid")))
+        # Fallback path: only watch.pid, pointing at a non-wa
+        # process - also must not be signalled.
+        os.remove(os.path.join(home, "data", "watch.lock"))
+        with open(os.path.join(home, "data", "watch.pid"), "w") as f:
+            f.write(f"{victim.pid}\n")
+        r = subprocess.run(["bash", os.path.join(home, "run.sh"), "stop"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(victim.poll())
 
 
 if __name__ == "__main__":

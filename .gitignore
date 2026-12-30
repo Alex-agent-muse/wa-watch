@@ -3,3 +3,4 @@ data/
 *.log
 *.pid
 qr.png
+__pycache__/

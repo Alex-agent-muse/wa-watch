@@ -93,7 +93,11 @@
  * received before this feature cannot be backfilled.
  *
  * Data (auth session, message store, state, rules, log) lives in
- * $WA_HOME or <tool dir>/data - local only, never commit it.
+ * $WA_DATA (legacy: $WA_HOME) or <tool dir>/data - local only,
+ * never commit it. WA_DATA wins: watchdog/hook define WA_HOME as
+ * the install dir, so honouring WA_HOME over WA_DATA pointed a
+ * watchdog-restarted daemon at the install root as its data dir
+ * (empty auth, no rules; 2026-12-30 incident).
  *
  * Safety: user's own account; unofficial protocol may trigger WhatsApp
  * risk controls - keep volume low. Rules must never promise bookings,
@@ -104,7 +108,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DIR = __dirname;
-const DATA = process.env.WA_HOME || path.join(DIR, 'data');
+const DATA = process.env.WA_DATA || process.env.WA_HOME || path.join(DIR, 'data');
 const AUTH_DIR = path.join(DATA, 'auth');
 const STORE = path.join(DATA, 'messages.jsonl');
 const STATE_FILE = path.join(DATA, 'state.json');
@@ -120,6 +124,7 @@ const CHECK_QUEUE = path.join(DATA, 'check-queue.jsonl');
 const CHECK_RESULTS = path.join(DATA, 'check-results.jsonl');
 const NOTIFY_RETRY = path.join(DATA, 'notify-retry.jsonl');
 const HEARTBEAT_FILE = path.join(DATA, 'heartbeat');
+const TERMINAL_FILE = path.join(DATA, 'terminal-stop.json');
 const NOTIFY_SEQ_FILE = path.join(DATA, 'notify-seq');
 const LID_MAP_FILE = path.join(DATA, 'lid-map.json');
 const MEDIA_DIR = process.env.WA_MEDIA_DIR || path.join(DATA, 'media');
@@ -570,6 +575,56 @@ function isHeartbeatStale(file = HEARTBEAT_FILE, maxAgeMs = 5 * 60 * 1000,
                           now = Date.now()) {
   return heartbeatAgeMs(file, now) > maxAgeMs;
 }
+// Terminal-stop marker for watchdog.py: a daemon that stops on
+// purpose (401/403/440/repeated 500/bad rules) must NOT be
+// auto-restarted - restarting fights another session or hammers a
+// logged-out/banned account. Only the watch daemon writes/clears
+// it (login/status must not leave a marker that blocks daemon
+// restart, nor clear one). Cleared on watch start and on a
+// successful watch connect. Returns true if the marker landed.
+// If the marker write itself fails, fall back to recording the
+// terminal stop in the heartbeat file (watchdog checks both), so
+// a failed marker write cannot turn into an auto-restart fight.
+function writeTerminalStop(info = {}, file = TERMINAL_FILE,
+                           heartbeatFile = HEARTBEAT_FILE) {
+  ensureData();
+  const rec = {
+    at: ts(), pid: process.pid, alert: info.alert || null,
+    code: info.code ?? null, reason: info.reason || null,
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const tmp = `${file}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(rec) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      return true;
+    } catch (e) {
+      try { // non-atomic direct write beats no marker at all
+        fs.writeFileSync(file, JSON.stringify(rec) + '\n', { mode: 0o600 });
+        return true;
+      } catch (e2) { /* retry, then heartbeat fallback below */ }
+    }
+  }
+  try {
+    writeHeartbeat(heartbeatFile, { connected: false,
+      disconnectedSince: rec.at });
+    const hb = JSON.parse(fs.readFileSync(heartbeatFile, 'utf8'));
+    hb.terminal = true;
+    hb.terminalAlert = rec.alert;
+    hb.terminalReason = rec.reason;
+    const tmp = `${heartbeatFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(hb) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, heartbeatFile);
+    log('terminal marker write failed; recorded terminal stop in heartbeat');
+    return true;
+  } catch (e) {
+    log(`terminal marker AND heartbeat fallback write failed: ${e.message}`);
+    return false;
+  }
+}
+function clearTerminalStop(file = TERMINAL_FILE) {
+  try { fs.unlinkSync(file); } catch (e) { /* already gone */ }
+}
 
 // ---------- watch process lock (P0-1, N11) ----------
 function pidAlive(pid) {
@@ -591,7 +646,8 @@ function parseLock(raw) {
   if (!raw) return null;
   try {
     const j = JSON.parse(raw);
-    if (j && j.pid) return { pid: parseInt(j.pid, 10), procStart: j.procStart || null };
+    if (j && j.pid) return { pid: parseInt(j.pid, 10), procStart: j.procStart || null,
+                             command: j.command || null };
   } catch (e) { /* legacy */ }
   const pid = parseInt(String(raw).trim(), 10);
   return pid ? { pid, procStart: null } : null;
@@ -616,12 +672,14 @@ function watchPid(lockFile = WATCH_LOCK) {
  * holder exists; steals a stale lock only if its content is unchanged
  * since we read it (no deleting a fresh lock someone else just made).
  */
-function acquireWatchLock(lockFile = WATCH_LOCK) {
+function acquireWatchLock(lockFile = WATCH_LOCK, command = 'watch') {
   fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const fd = fs.openSync(lockFile, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: ts(),
+      // command lets watchdog.py tell the daemon apart from a
+      // login/status holder (which it must never kill/restart).
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: ts(), command,
                                         procStart: procStartOf(process.pid) }));
       fs.closeSync(fd);
       let released = false;
@@ -648,8 +706,8 @@ function acquireWatchLock(lockFile = WATCH_LOCK) {
   throw new Error('could not acquire watch lock');
 }
 /** Take the session lock or exit(3) with an explanation. */
-function acquireSessionLockOrExit(action) {
-  try { return acquireWatchLock(); } catch (e) {
+function acquireSessionLockOrExit(action, command) {
+  try { return acquireWatchLock(WATCH_LOCK, command); } catch (e) {
     console.error(e.message);
     console.error(`Refusing to ${action}: a second connection would kick the daemon (440) and may lose messages.`);
     console.error('Stop it first (./run.sh stop), or use `wa send` which goes through the daemon.');
@@ -1898,7 +1956,7 @@ function createConnectionAlerter({ threshold = 3, notifyFn = notify,
  * disconnect happens before first connect, exits(1) after it
  * (heartbeat then goes stale and the hook alerts - N4).
  */
-async function connect({ onMessage, onSock } = {}) {
+async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
   ensureData();
   const {
     default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion,
@@ -1942,6 +2000,7 @@ async function connect({ onMessage, onSock } = {}) {
           }
           if (connection === 'open') {
             connectedAt = Date.now();
+            if (terminalMarker) clearTerminalStop(); // connected: superseded
             streak500 = 0; first500At = null;
             streak515 = 0;
             log(`WhatsApp connected as ${sock.user ? sock.user.id : 'unknown'}`);
@@ -1969,7 +2028,18 @@ async function connect({ onMessage, onSock } = {}) {
             const cls = classifyDisconnect(code, streak500, first500At ? Date.now()-first500At : 0);
             if (cls.action === 'stop') {
               log(`terminal disconnect: ${cls.reason}`);
-              notify({ type: cls.alert, text: `WhatsApp 连接终止：${cls.reason}` });
+              // Only the watch daemon marks terminal stops; a
+              // login/status terminal disconnect must not block
+              // daemon auto-restart. writeTerminalStop falls back
+              // to the heartbeat record if the marker write fails.
+              let markerOk = true;
+              if (terminalMarker) {
+                markerOk = writeTerminalStop({ alert: cls.alert, code,
+                                               reason: cls.reason });
+              }
+              notify({ type: cls.alert,
+                       text: `WhatsApp 连接终止：${cls.reason}` +
+                             (markerOk ? '' : '（terminal 标记写入失败，watchdog 可能自动重启，请人工检查）') });
               if (!settled) {
                 settled = true;
                 const err = new Error(cls.reason);
@@ -2024,7 +2094,7 @@ function textOf(msg) {
 
 // ---------- commands ----------
 async function cmdLogin() {
-  const release = acquireSessionLockOrExit('log in'); // N11: hold, not just check
+  const release = acquireSessionLockOrExit('log in', 'login'); // N11: hold, not just check
   try {
     log('login: waiting for QR scan / existing session...');
     const sock = await connect({});
@@ -2051,7 +2121,7 @@ async function cmdStatus(online) {
   const pid = watchPid();
   console.log(pid ? `watch daemon running (pid ${pid})` : 'watch daemon not running');
   if (online) {
-    const release = acquireSessionLockOrExit('run an online status check');
+    const release = acquireSessionLockOrExit('run an online status check', 'status');
     try {
       const sock = await connect({});
       console.log(`online check ok: ${sock.user && sock.user.id}`);
@@ -2278,11 +2348,15 @@ async function cmdWatch() {
   });
 
   // N8: unparseable rules.json refuses startup (loud, not 0 rules).
+  clearTerminalStop(); // fresh start supersedes an old terminal stop
   const { rules, error: rulesError } = loadRulesStrict();
   if (rulesError) {
     log(`RULES ERROR, refusing to start: ${rulesError}`);
+    const markerOk = writeTerminalStop({ alert: 'rule_error',
+                                         reason: rulesError });
     notify({ type: 'rule_error',
-             text: `rules.json 解析失败，watch 拒绝启动：${rulesError}` });
+             text: `rules.json 解析失败，watch 拒绝启动：${rulesError}` +
+                   (markerOk ? '' : '（terminal 标记写入失败，watchdog 可能自动重启，请人工检查）') });
     cleanup();
     process.exit(1);
   }
@@ -2598,6 +2672,7 @@ async function cmdWatch() {
   setInterval(()=>{ drainChecks().catch((e)=>log(`check drain error: ${e.message}`)); }, 1000);
 
   await connect({
+    terminalMarker: true,
     onSock: (sock, isConnected) => {
       currentSock = sock;
       connected = isConnected;
@@ -2907,6 +2982,32 @@ async function cmdDryRun() {
     check('N4 fresh heartbeat is not stale', !isHeartbeatStale(hb));
     check('N4 old heartbeat is stale',
           isHeartbeatStale(hb, 5 * 60 * 1000, Date.now() + 6 * 60 * 1000));
+    const term = path.join(tmp4, 'terminal-stop.json');
+    check('watchdog terminal marker write returns true',
+          writeTerminalStop({ alert: 'logged_out', code: 401,
+                              reason: 'test' }, term) === true);
+    const termRec = JSON.parse(fs.readFileSync(term, 'utf8'));
+    check('watchdog terminal marker written',
+          termRec.alert === 'logged_out' && termRec.code === 401 && !!termRec.at);
+    clearTerminalStop(term);
+    check('watchdog terminal marker cleared', !fs.existsSync(term));
+    // Marker path unwritable (parent is a file): must fall back to
+    // recording the terminal stop in the heartbeat, not lose it.
+    const blocker = path.join(tmp4, 'blocker');
+    fs.writeFileSync(blocker, 'x');
+    const hb2 = path.join(tmp4, 'heartbeat2');
+    check('watchdog terminal marker write failure falls back to heartbeat',
+          writeTerminalStop({ alert: 'connection_replaced', code: 440,
+                              reason: 'test' },
+                            path.join(blocker, 'terminal-stop.json'),
+                            hb2) === true &&
+          JSON.parse(fs.readFileSync(hb2, 'utf8')).terminal === true);
+    // Both marker and heartbeat unwritable: returns false so the
+    // caller can say so in its alert instead of exiting silently.
+    check('watchdog terminal marker+heartbeat failure returns false',
+          writeTerminalStop({ alert: 'x', reason: 'test' },
+                            path.join(blocker, 'terminal-stop.json'),
+                            path.join(blocker, 'heartbeat')) === false);
   } finally { fs.rmSync(tmp4, { recursive: true, force: true }); }
 
   console.log('\n-- N6: notify-only stage does not auto-advance --');
@@ -3587,7 +3688,7 @@ Usage:
   wa dry-run                   self-test (no login, no real send)
   wa --help                    this help
 
-Data dir: $WA_HOME or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
+Data dir: $WA_DATA (legacy $WA_HOME) or ${DATA} (auth/, messages.jsonl, state.json, rules.json,
   notifications.jsonl, notify-retry.jsonl, notify-seq, media/, send-queue.jsonl,
   send-results.jsonl, send-cancels.jsonl, watch.lock, heartbeat, wa.log)
 Receipt ok:true = handed to the WhatsApp socket, not delivery-confirmed.
@@ -3630,13 +3731,14 @@ if (require.main === module) {
     process.exit(e.exitCode || 1); // R8 terminal-disconnect codes
   });
 }
-module.exports = { decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
+module.exports = { dataDir: DATA, decide, normalizeNumber, jidOf, ruleForNumber, extractPrice,
                    validateRules, loadRulesStrict, handleIncoming, enqueueSend,
                    cancelSend, waitSendResult, drainSendQueue, compactSendFiles,
                    acquireWatchLock, watchPid, parseLock, readLockRaw,
                    notifyTo, retryPendingNotifications, reconcileNotifications,
                    pendingNotifyMsgIds, createReceiptHaltState,
                    writeHeartbeat, isHeartbeatStale, confirmPendingStage,
+                   writeTerminalStop, clearTerminalStop,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
                    backoffAfterStable,

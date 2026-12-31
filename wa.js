@@ -2025,6 +2025,10 @@ function createAttemptGuard({ timeoutMs, onTimeout,
  * Returns which path was taken, for the log line.
  */
 function terminateHungSocket(sock) {
+  // Mark before terminating so the ws close logger can label the
+  // resulting 1006 as self-inflicted, not a link failure.
+  try { if (sock && sock._waMarkLocalClose) sock._waMarkLocalClose(); }
+  catch (e) { /* marking must not block termination */ }
   const raw = sock && sock.ws && sock.ws.socket;
   if (raw && typeof raw.terminate === 'function') {
     raw.terminate();
@@ -2035,6 +2039,62 @@ function terminateHungSocket(sock) {
     return 'sock.end';
   }
   return null;
+}
+/**
+ * Log the UNDERLYING WebSocket close code/reason. Baileys maps
+ * every ws 'close' to Boom 428 'Connection Terminated' and drops
+ * the ws close arguments, so a 428 alone cannot tell who cut the
+ * connection: ws 1006 (abnormal, no close frame) points at the
+ * link/egress dying mid-flight, 1000/1001 means the peer closed
+ * cleanly. Attach to the RAW socket (sock.ws.socket) right
+ * after makeWASocket, before 'open': Baileys' end() calls
+ * ws.removeAllListeners('close') on the wrapper (sock.ws), so a
+ * listener there is deleted whenever end() runs before the ws
+ * close event (error-first disconnects, stream errors, 408) and
+ * the close line is lost; Baileys never clears the raw socket's
+ * listeners. Fall back to the wrapper only if the raw socket is
+ * unreachable. Logging only; Baileys' own close handling
+ * (classify/retry) is untouched. Reason/error text is
+ * peer-controlled: strip control chars (incl. U+0085/U+2028/
+ * U+2029 line separators) and cap length. A close we caused
+ * ourselves (hung-socket terminate) is marked local so its 1006
+ * is not misread as a link failure.
+ */
+function sanitizeLogText(s, cap = 120) {
+  return String(s == null ? '' : s)
+    .replace(/[\x00-\x1f\x7f\u0085\u2028\u2029]/g, ' ').slice(0, cap);
+}
+function formatWsClose(code, reason, local = false) {
+  let r = '';
+  try { r = reason ? reason.toString() : ''; } catch (e) { r = ''; }
+  return `ws close code=${code} reason="${sanitizeLogText(r)}"` +
+    (local ? ' local=self-terminated' : '');
+}
+function attachWsCloseLogger(sock, logFn = log) {
+  const raw = sock && sock.ws && sock.ws.socket;
+  const ws = (raw && typeof raw.on === 'function') ? raw
+    : (sock && sock.ws);
+  if (!ws || typeof ws.on !== 'function') return false;
+  let logged = false;
+  let errors = 0;
+  let local = false;
+  try { sock._waMarkLocalClose = () => { local = true; }; }
+  catch (e) { /* frozen sock: close line just lacks the marker */ }
+  ws.on('close', (code, reason) => {
+    if (logged) return; // one line per attempt, never a flood
+    logged = true;
+    try { logFn(formatWsClose(code, reason, local)); } catch (e) { /* log must not break close handling */ }
+  });
+  ws.on('error', (e) => {
+    // The error preceding a 1006 (ECONNRESET etc.) is the other
+    // half of the evidence. Baileys also handles this event;
+    // an extra listener does not consume it. Cap at 2 lines.
+    if (++errors > 2) return;
+    try {
+      logFn(`ws error: ${sanitizeLogText((e && (e.code || e.message)) || 'unknown')}`);
+    } catch (err) { /* ignore */ }
+  });
+  return true;
 }
 /**
  * Connect with in-daemon reconnect: transient failures back off
@@ -2110,6 +2170,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
       if (guard.dead) return; // deadline fired during setup; retry already queued
       sock = makeWASocket({ auth: authState, version, printQRInTerminal: false,
                             connectTimeoutMs: 20000 });
+      attachWsCloseLogger(sock); // raw ws close code, see above
       sock.ev.on('creds.update', saveCreds);
       sock.ev.on('connection.update', async (u) => {
         if (guard.dead) return;
@@ -3311,6 +3372,53 @@ async function cmdDryRun() {
     check('terminateHungSocket prefers ws.socket.terminate, falls back to sock.end',
           how1 === 'ws.socket.terminate' && terminated === 1 &&
           how2 === 'sock.end' && ended === 1 && how3 === null);
+    // Raw ws close logging: code/reason survive, reason sanitised,
+    // one line per attempt even if close fires twice.
+    check('formatWsClose keeps code and reason',
+          formatWsClose(1006, Buffer.from('')) === 'ws close code=1006 reason=""' &&
+          formatWsClose(1000, Buffer.from('bye')) === 'ws close code=1000 reason="bye"' &&
+          formatWsClose(1001, null) === 'ws close code=1001 reason=""');
+    check('formatWsClose strips control chars and caps reason',
+          !/[\x00-\x1f]/.test(formatWsClose(1006, Buffer.from('a\nb\x07c'))) &&
+          formatWsClose(1006, Buffer.alloc(300, 0x61)).length < 160);
+    check('formatWsClose strips U+0085/U+2028/U+2029, marks local',
+          formatWsClose(1006, 'a\u0085b\u2028c\u2029d') ===
+            'ws close code=1006 reason="a b c d"' &&
+          formatWsClose(1006, '', true) ===
+            'ws close code=1006 reason="" local=self-terminated');
+    const { EventEmitter } = require('events');
+    const fakeWs = new EventEmitter();
+    const lines = [];
+    const attached = attachWsCloseLogger({ ws: fakeWs }, (s) => lines.push(s));
+    fakeWs.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+    fakeWs.emit('error', new Error('second\nline\u2028here'));
+    fakeWs.emit('error', new Error('third must be capped'));
+    fakeWs.emit('close', 1006, Buffer.from(''));
+    fakeWs.emit('close', 1006, Buffer.from('dup'));
+    check('attachWsCloseLogger logs capped sanitised errors + one close line',
+          attached === true && lines.length === 3 &&
+          lines[0] === 'ws error: ECONNRESET' &&
+          lines[1] === 'ws error: second line here' &&
+          lines[2] === 'ws close code=1006 reason=""');
+    // Baileys end() removeAllListeners('close') on the WRAPPER:
+    // logger on the raw socket must survive it (error-first and
+    // stream-error disconnects), and hung-terminate marks local.
+    const rawSock = new EventEmitter();
+    rawSock.terminate = () => rawSock.emit('close', 1006, Buffer.from(''));
+    const wrapper = new EventEmitter();
+    wrapper.socket = rawSock;
+    const lines2 = [];
+    const sock2 = { ws: wrapper };
+    attachWsCloseLogger(sock2, (s) => lines2.push(s));
+    wrapper.removeAllListeners('close'); // Baileys end()
+    terminateHungSocket(sock2);
+    check('close logger survives wrapper removeAllListeners, marks local',
+          lines2.length === 1 &&
+          lines2[0] === 'ws close code=1006 reason="" local=self-terminated');
+    check('attachWsCloseLogger tolerates missing ws',
+          attachWsCloseLogger(null) === false &&
+          attachWsCloseLogger({}) === false &&
+          attachWsCloseLogger({ ws: {} }) === false);
   }
   alerter.recordFailure('blip');
   alerter.recordSuccess();
@@ -3925,6 +4033,7 @@ module.exports = { dataDir: DATA, decide, normalizeNumber, jidOf, ruleForNumber,
                    writeTerminalStop, clearTerminalStop,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
+                   formatWsClose, attachWsCloseLogger,
                    backoffAfterStable,
                    createConnectionAlerter, validateSendNumber, withFileLock,
                    resolveIncoming, rememberMapping, loadLidMap, saveLidMap,

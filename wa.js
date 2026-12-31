@@ -2037,6 +2037,42 @@ function terminateHungSocket(sock) {
   return null;
 }
 /**
+ * Log the UNDERLYING WebSocket close code/reason. Baileys maps
+ * every ws 'close' to Boom 428 'Connection Terminated' and drops
+ * the ws close arguments, so a 428 alone cannot tell who cut the
+ * connection: ws 1006 (abnormal, no close frame) points at the
+ * link/egress dying mid-flight, 1000/1001 means the peer closed
+ * cleanly. sock.ws is Baileys' EventEmitter wrapper and forwards
+ * the raw ws events with their arguments, so attach there right
+ * after makeWASocket, before 'open'. Logging only; Baileys'
+ * own close handling (classify/retry) is untouched. Reason is
+ * peer-controlled bytes: strip control chars and cap length.
+ */
+function formatWsClose(code, reason) {
+  let r = '';
+  try { r = reason ? reason.toString() : ''; } catch (e) { r = ''; }
+  r = r.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 120);
+  return `ws close code=${code} reason="${r}"`;
+}
+function attachWsCloseLogger(sock, logFn = log) {
+  const ws = sock && sock.ws;
+  if (!ws || typeof ws.on !== 'function') return false;
+  let logged = false;
+  ws.on('close', (code, reason) => {
+    if (logged) return; // one line per attempt, never a flood
+    logged = true;
+    try { logFn(formatWsClose(code, reason)); } catch (e) { /* log must not break close handling */ }
+  });
+  ws.on('error', (e) => {
+    // The error preceding a 1006 (ECONNRESET etc.) is the other
+    // half of the evidence. Baileys also handles this event;
+    // an extra listener does not consume it.
+    try { logFn(`ws error: ${(e && (e.code || e.message)) || 'unknown'}`); }
+    catch (err) { /* ignore */ }
+  });
+  return true;
+}
+/**
  * Connect with in-daemon reconnect: transient failures back off
  * (2s..60s, reset only after 60s stable - N9) and retry; terminal
  * codes (440/403/loggedOut, repeated 500) notify and stop (N9/R1).
@@ -2110,6 +2146,7 @@ async function connect({ onMessage, onSock, terminalMarker = false } = {}) {
       if (guard.dead) return; // deadline fired during setup; retry already queued
       sock = makeWASocket({ auth: authState, version, printQRInTerminal: false,
                             connectTimeoutMs: 20000 });
+      attachWsCloseLogger(sock); // raw ws close code, see above
       sock.ev.on('creds.update', saveCreds);
       sock.ev.on('connection.update', async (u) => {
         if (guard.dead) return;
@@ -3311,6 +3348,30 @@ async function cmdDryRun() {
     check('terminateHungSocket prefers ws.socket.terminate, falls back to sock.end',
           how1 === 'ws.socket.terminate' && terminated === 1 &&
           how2 === 'sock.end' && ended === 1 && how3 === null);
+    // Raw ws close logging: code/reason survive, reason sanitised,
+    // one line per attempt even if close fires twice.
+    check('formatWsClose keeps code and reason',
+          formatWsClose(1006, Buffer.from('')) === 'ws close code=1006 reason=""' &&
+          formatWsClose(1000, Buffer.from('bye')) === 'ws close code=1000 reason="bye"' &&
+          formatWsClose(1001, null) === 'ws close code=1001 reason=""');
+    check('formatWsClose strips control chars and caps reason',
+          !/[\x00-\x1f]/.test(formatWsClose(1006, Buffer.from('a\nb\x07c'))) &&
+          formatWsClose(1006, Buffer.alloc(300, 0x61)).length < 160);
+    const { EventEmitter } = require('events');
+    const fakeWs = new EventEmitter();
+    const lines = [];
+    const attached = attachWsCloseLogger({ ws: fakeWs }, (s) => lines.push(s));
+    fakeWs.emit('error', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+    fakeWs.emit('close', 1006, Buffer.from(''));
+    fakeWs.emit('close', 1006, Buffer.from('dup'));
+    check('attachWsCloseLogger logs error + one close line',
+          attached === true && lines.length === 2 &&
+          lines[0] === 'ws error: ECONNRESET' &&
+          lines[1] === 'ws close code=1006 reason=""');
+    check('attachWsCloseLogger tolerates missing ws',
+          attachWsCloseLogger(null) === false &&
+          attachWsCloseLogger({}) === false &&
+          attachWsCloseLogger({ ws: {} }) === false);
   }
   alerter.recordFailure('blip');
   alerter.recordSuccess();
@@ -3925,6 +3986,7 @@ module.exports = { dataDir: DATA, decide, normalizeNumber, jidOf, ruleForNumber,
                    writeTerminalStop, clearTerminalStop,
                    resetRuleStage, shouldAdvanceOnSent,
                    classifyDisconnect, next500Streak, next515Streak,
+                   formatWsClose, attachWsCloseLogger,
                    backoffAfterStable,
                    createConnectionAlerter, validateSendNumber, withFileLock,
                    resolveIncoming, rememberMapping, loadLidMap, saveLidMap,
